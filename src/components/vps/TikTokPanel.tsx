@@ -14,15 +14,15 @@ import { Panel, Pill, Segmented, EmptyState, fmtAgo, fmtDateTime } from "@/compo
 import { cn } from "@/lib/utils";
 
 type Row = { kind: string; row_key: string; data: any; updated_at: string };
-type Mode = "draft" | "schedule" | "publish";
+type Mode = "draft" | "queue" | "schedule" | "publish";
 /** Buffer connects social accounts only in its own UI (the API publishes to already connected channels). */
 const BUFFER_CHANNELS_URL = "https://account.buffer.com/channels";
-const LATEST_AGENT = "1.5";
+const LATEST_AGENT = "1.6";
 const UPDATE_CMD = "curl -fsSL https://inverk-clips.lovable.app/vps/update.sh | sudo bash";
 
 function agentLatest(v?: string | null) {
   const m = /^(\d+)\.(\d+)/.exec(v ?? ""); if (!m) return false;
-  return Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 5);
+  return Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 6);
 }
 
 export function TikTokPanel({ agentId, version, rows }: { agentId: string; version: string | null; rows: Row[] }) {
@@ -164,7 +164,7 @@ function PublishForm({ agentId, agentOk, limited, channels, onDone }: {
     <Panel title="Отправить клип в TikTok" description="Черновик появится в Buffer; «Сейчас» и «По расписанию» публикуют без захода в Buffer.">
       <form className="grid gap-3 md:grid-cols-2" onSubmit={async (e) => {
         e.preventDefault(); if (!selected || !job || !text.trim()) return;
-        const action = mode === "draft" ? "Создать черновик" : mode === "schedule" ? "Запланировать публикацию" : "Опубликовать сейчас";
+        const action = mode === "draft" ? "Создать черновик" : mode === "queue" ? "Поставить в очередь Buffer" : mode === "schedule" ? "Запланировать публикацию" : "Опубликовать сейчас";
         if (!confirm(`${action} в TikTok @${selected.data.name}?`)) return;
         setBusy(true);
         try {
@@ -183,7 +183,7 @@ function PublishForm({ agentId, agentOk, limited, channels, onDone }: {
               {options.map((c) => <option key={c.job.id} value={c.job.id}>{c.title}{c.source === "live" ? " · эфир" : c.source === "folder" ? " · папка" : " · ролик"}</option>)}
             </select></label>
           <div className="space-y-1"><span className="label-xs">Когда</span>
-            <Segmented value={mode} onChange={setMode} items={[{ key: "draft", label: "Черновик" }, { key: "publish", label: "Сейчас" }, { key: "schedule", label: "По расписанию" }]} />
+            <Segmented value={mode} onChange={setMode} items={[{ key: "draft", label: "Черновик" }, { key: "queue", label: "В очередь Buffer" }, { key: "publish", label: "Сейчас" }, { key: "schedule", label: "Своё время" }]} />
             {mode === "schedule" && <Input aria-label="Время публикации" type="datetime-local" required value={due} onChange={(e) => setDue(e.target.value)} className="mt-2" />}
           </div>
         </div>
@@ -192,7 +192,7 @@ function PublishForm({ agentId, agentOk, limited, channels, onDone }: {
             <Textarea aria-label="Подпись TikTok" placeholder="Текст и хэштеги" maxLength={2200} className="min-h-28 flex-1" value={text} onChange={(e) => setText(e.target.value)} /></label>
           {blocked && <p className="text-xs text-warning">{blocked}</p>}
           <Button type="submit" disabled={busy || !!blocked || !selected || !job || !text.trim() || (mode === "schedule" && !due)}>
-            <Send className="h-4 w-4" /> {mode === "draft" ? "Создать черновик" : mode === "schedule" ? "Запланировать" : "Опубликовать сейчас"}
+            <Send className="h-4 w-4" /> {mode === "draft" ? "Создать черновик" : mode === "queue" ? "В очередь Buffer" : mode === "schedule" ? "Запланировать" : "Опубликовать сейчас"}
           </Button>
         </div>
       </form>

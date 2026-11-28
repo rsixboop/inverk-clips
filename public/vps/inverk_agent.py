@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.5"
+VERSION = "1.6"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -334,6 +334,7 @@ def op_buffer_draft(c, a, cmd_id, st):
            "saveToDraft": True, "assets": [{"video": {"url": a["video_url"]}}]}
     if a.get("mode") == "publish": inp.update({"mode": "shareNow", "saveToDraft": False})
     elif a.get("mode") == "schedule": inp.update({"mode": "customScheduled", "saveToDraft": False, "dueAt": a["due_at"]})
+    elif a.get("mode") == "queue": inp.update({"mode": "addToQueue", "saveToDraft": False})  # Buffer picks its next posting slot
     try: data = gql(c, M_DRAFT, {"input": inp}, timeout=45)
     except BufferRateLimited as e: sub.pop(cmd_id, None); save_state(st); raise RuntimeError(f"Buffer rejected: {e}") from None  # 429 = not accepted
     except urllib.error.HTTPError as e:
@@ -346,7 +347,7 @@ def op_buffer_draft(c, a, cmd_id, st):
     return {"post_id": r["post"]["id"], "draft": inp["saveToDraft"], "submission": a.get("mode", "draft"), "publication_confirmed": False}
 
 def op_ready_post(c, a, cmd_id, st):
-    if a.get("authorized_channel_id") != a.get("channel_id") or a.get("mode") not in ("draft", "schedule", "publish"):
+    if a.get("authorized_channel_id") != a.get("channel_id") or a.get("mode") not in ("draft", "schedule", "publish", "queue"):
         raise RuntimeError("explicit account authorization required")
     if a["mode"] == "schedule":
         from datetime import datetime, timezone

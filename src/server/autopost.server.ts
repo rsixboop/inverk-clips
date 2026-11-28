@@ -4,7 +4,8 @@
 // - one submission per account slot; at most MAX_SUBMITS per run (Buffer requests are rate limited);
 // - submissions reuse the owner's tiktokPost path (agent re-checks the channel; ambiguous outcomes never replayed);
 // - when an account's pool is short, the best fresh raw clips of its streamers are queued for packaging (daily cap).
-import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, composeCaption, localYmd, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
+import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, composeCaption, localYmd, queueAllowance, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
+import { agentSupportsQueue } from "@/lib/vps-ops";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
@@ -32,7 +33,13 @@ export async function listLedger(uid: string) {
   const ids = rows.map((r) => r.cmd_id).filter(Boolean) as string[];
   const { data: cmds } = ids.length ? await db.from("vps_commands").select("id,status,result,error").in("id", ids) : { data: [] };
   const byId = new Map((cmds ?? []).map((c) => [c.id, c]));
-  return rows.map((r) => ({ ...r, command: r.cmd_id ? byId.get(r.cmd_id) ?? null : null }));
+  const { data: posts } = await db.from("vps_mirror").select("row_key,data").eq("user_id", uid).eq("kind", "buffer:posts").limit(1000);
+  const postBy = new Map((posts ?? []).map((p) => [p.row_key, p.data as { status?: string; due_at?: string | null; sent_at?: string | null; external_link?: string | null }]));
+  return rows.map((r) => {
+    const command = r.cmd_id ? byId.get(r.cmd_id) ?? null : null;
+    const postId = (command?.result as { post_id?: string } | null)?.post_id;
+    return { ...r, command, buffer: postId ? postBy.get(postId) ?? null : null };
+  });
 }
 
 /** Cron entry: every owner with autoposting enabled. `force` skips the 10-minute pacing (owner pressed "run now"). */
@@ -59,7 +66,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
 
   const { data: agent } = await db.from("vps_agents").select("id,agent_version,last_seen_at").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle();
   if (!agent?.last_seen_at || now.getTime() - Date.parse(agent.last_seen_at) > 75_000) return note("ждём: VPS не на связи");
-  const { data: mirror } = await db.from("vps_mirror").select("kind,row_key,data,updated_at").eq("agent_id", agent.id).in("kind", ["buffer:channels", "buffer:error"]);
+  const { data: mirror } = await db.from("vps_mirror").select("kind,row_key,data,updated_at").eq("agent_id", agent.id).in("kind", ["buffer:channels", "buffer:error", "buffer:posts"]);
   const bufErr = (mirror ?? []).find((m) => m.kind === "buffer:error")?.data as { retry_at?: string } | undefined;
   if (bufErr?.retry_at && Date.parse(bufErr.retry_at) > now.getTime()) return note(`ждём: лимит Buffer до ${bufErr.retry_at}`);
   const channels = new Map((mirror ?? []).filter((m) => m.kind === "buffer:channels" && (m.data as { service?: string }).service === "tiktok").map((m) => [m.row_key, m.data as { name?: string; disconnected?: boolean }]));
@@ -96,8 +103,20 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     const ch = channels.get(account);
     if (!ch) { log.push(`${account.slice(0, 6)}: нет в Buffer`); continue; }
     if (ch.disconnected) { log.push(`@${ch.name}: отключён в Buffer`); continue; }
-    const free = upcomingSlots(rule.times, now).filter((d) => !takenSlots.has(`${account}|${d.toISOString()}`));
     const mine = pool.filter((p) => rule.monitors.includes(p.monitor_id) && !reserved.has(p.job_id));
+    let free: (Date | null)[];
+    if (rule.mode === "queue") {
+      // Buffer picks the time (its posting schedule, tuned to the audience); we only pace the volume.
+      if (!agentSupportsQueue(agent.agent_version)) { log.push(`@${ch.name}: очередь Buffer требует агент 1.6`); continue; }
+      const today = localYmd(now);
+      const submittedToday = ledger.filter((l) => l.account === account && l.state !== "failed" && localYmd(new Date(l.at)) === today).length;
+      const chUpdated = (mirror ?? []).find((m) => m.kind === "buffer:channels" && m.row_key === account)?.updated_at ?? new Date(0).toISOString();
+      const waiting = (mirror ?? []).filter((m) => m.kind === "buffer:posts" && (m.data as { channel?: string; status?: string }).channel === account && (m.data as { status?: string }).status === "scheduled").length
+        + ledger.filter((l) => l.account === account && l.state !== "failed" && Date.parse(l.at) > Date.parse(chUpdated)).length; // sent after the last Buffer sync
+      free = Array.from({ length: queueAllowance(rule, submittedToday, waiting) }, () => null);
+    } else {
+      free = upcomingSlots(rule.times, now).filter((d) => !takenSlots.has(`${account}|${d.toISOString()}`));
+    }
     deficits[account] = Math.max(0, free.length - mine.length);
     for (const slot of free) {
       if (submits >= MAX_SUBMITS) break;
@@ -111,9 +130,9 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");
 }
 
-async function submitOne(db: Db, uid: string, agentId: string, account: string, name: string, rule: AutopostSettings["accounts"][string], pick: { job_id: string; src: string; monitor_id: string; reason: string | null }, slot: Date): Promise<string> {
+async function submitOne(db: Db, uid: string, agentId: string, account: string, name: string, rule: AutopostSettings["accounts"][string], pick: { job_id: string; src: string; monitor_id: string; reason: string | null }, slot: Date | null): Promise<string> {
   const key = `${LEDGER}${pick.job_id}`; const at = new Date().toISOString();
-  const base: LedgerRow = { job_id: pick.job_id, src_job: pick.src, account, due_at: slot.toISOString(), mode: rule.mode, state: "submitting", at };
+  const base: LedgerRow = { job_id: pick.job_id, src_job: pick.src, account, due_at: slot ? slot.toISOString() : null, mode: rule.mode, state: "submitting", at };
   // Barrier: the unique (user, provider) row makes a second run/account unable to take the same clip.
   const { error: dup } = await db.from("provider_configs").insert({ user_id: uid, provider: key, settings: base as never });
   if (dup) return `@${name}: клип уже занят`;
@@ -122,9 +141,9 @@ async function submitOne(db: Db, uid: string, agentId: string, account: string, 
   try {
     const { bufferOperation } = await import("./tiktok-buffer.server");
     const r = await bufferOperation(uid, "tiktokPost", { agent_id: agentId, job_id: pick.job_id, channel_id: account, authorized_channel_id: account, text: caption,
-      mode: rule.mode === "draft" ? "draft" : "schedule", ...(rule.mode === "schedule" ? { due_at: slot.toISOString() } : {}) }) as { command_id?: string };
+      mode: rule.mode, ...(rule.mode === "schedule" && slot ? { due_at: slot.toISOString() } : {}) }) as { command_id?: string };
     await db.from("provider_configs").update({ settings: { ...base, state: "submitted", cmd_id: r.command_id, caption } as never, updated_at: new Date().toISOString() }).eq("user_id", uid).eq("provider", key);
-    return `@${name}: ${rule.mode === "schedule" ? `на ${slot.toISOString().slice(11, 16)} UTC` : "черновик"}`;
+    return `@${name}: ${rule.mode === "queue" ? "в очередь Buffer" : rule.mode === "schedule" && slot ? `на ${slot.toISOString().slice(11, 16)} UTC` : "черновик"}`;
   } catch (e) {
     // Rejected before any Buffer command existed (validation, agent check): free the clip for a later run.
     await db.from("provider_configs").delete().eq("user_id", uid).eq("provider", key);

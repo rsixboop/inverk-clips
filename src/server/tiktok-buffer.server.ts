@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { tiktokPostSchema, tiktokIdemKey, agentSupportsBuffer } from "@/lib/vps-ops";
+import { tiktokPostSchema, tiktokIdemKey, agentSupportsBuffer, agentSupportsQueue } from "@/lib/vps-ops";
 
 /** Buffer is rate limited per plan: refreshes and status checks are deduplicated per 10-minute window (the agent enforces the same gap). */
 const BUFFER_GAP_MS = 10 * 60_000;
@@ -34,6 +34,7 @@ export async function bufferOperation(owner: string, operation: string, input: u
   }
   const post = operation === "tiktokPost" ? tiktokPostSchema.parse(input) : null;
   if (post && (!agentSupportsBuffer(agent.agent_version) || !agent.last_seen_at || Date.now() - Date.parse(agent.last_seen_at) > 75_000)) throw Error("Нужен онлайн VPS агент 1.2 или новее");
+  if (post?.mode === "queue" && !agentSupportsQueue(agent.agent_version)) throw Error("Очередь Buffer: нужен агент VPS 1.6 — обновите агент");
   const idem_key = post ? tiktokIdemKey(post) : `buffer.refresh:${agent.id}:${Math.floor(Date.now() / BUFFER_GAP_MS)}`;
   const { data: existing } = await db.from("vps_commands").select("id,status,args").eq("user_id", owner).eq("idem_key", idem_key).maybeSingle();
   if (existing) {

@@ -18,7 +18,7 @@ class TikTok(unittest.TestCase):
             with self.assertRaises(RuntimeError): A.op_ready_post({}, self.args, "1", {"done": {}})
             self.assertEqual(gql.call_count, 1)
     def test_publish_schedule_and_draft_modes(self):
-        for mode, expected in [("publish", "shareNow"), ("schedule", "customScheduled"), ("draft", "addToQueue")]:
+        for mode, expected in [("publish", "shareNow"), ("schedule", "customScheduled"), ("draft", "addToQueue"), ("queue", "addToQueue")]:
             inputs = []
             def gql(c, q, v=None, timeout=30):
                 if q == A.Q_CHANNEL: return {"channel": {"id": CHANNEL, "service": "tiktok", "isDisconnected": False, "isLocked": False}}

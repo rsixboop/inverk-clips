@@ -5,13 +5,20 @@ export const AUTOPOST_TZ = "Europe/Oslo";
 export type AccountRule = {
   enabled: boolean;
   monitors: string[];            // live_monitors ids whose clips fit this account ([] = none)
-  times: string[];               // "HH:MM" local posting slots per day
-  mode: "schedule" | "draft";    // schedule = Buffer publishes at the slot; draft = owner confirms in Buffer
+  times: string[];               // "HH:MM" local posting slots per day (mode schedule/draft)
+  mode: "queue" | "schedule" | "draft"; // queue = Buffer's own posting slots; schedule = our slots; draft = owner confirms in Buffer
+  per_day: number;               // queue mode: posts handed to Buffer per local day
+  queue_max: number;             // queue mode: never keep more than this many waiting in the Buffer queue
   hashtags: string;              // always appended, e.g. "#gta6 #стрим"
 };
 export type AutopostSettings = { enabled: boolean; accounts: Record<string, AccountRule>; max_auto_packs_per_day: number; last_run?: string | undefined; last_note?: string | undefined; packs_day?: string | undefined; packs_today?: number | undefined };
 export const AUTOPOST_DEFAULTS: AutopostSettings = { enabled: false, accounts: {}, max_auto_packs_per_day: 12 };
-export const DEFAULT_RULE: AccountRule = { enabled: false, monitors: [], times: ["13:00", "18:00", "21:30"], mode: "schedule", hashtags: "" };
+export const DEFAULT_RULE: AccountRule = { enabled: false, monitors: [], times: ["13:00", "18:00", "21:30"], mode: "queue", per_day: 2, queue_max: 4, hashtags: "" };
+
+/** Queue mode pacing: how many posts may be handed to Buffer now. */
+export function queueAllowance(rule: Pick<AccountRule, "per_day" | "queue_max">, submittedToday: number, waitingInBuffer: number): number {
+  return Math.max(0, Math.min(rule.per_day - submittedToday, rule.queue_max - waitingInBuffer));
+}
 
 export const validTime = (t: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
 

@@ -120,7 +120,8 @@ export const packStates = createServerFn({ method: "POST" }).middleware([require
 // ---------- autoposting ----------
 const ruleSchema = z.object({
   enabled: z.boolean(), monitors: z.array(z.string().uuid()).max(50),
-  times: z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)).max(8), mode: z.enum(["schedule", "draft"]), hashtags: z.string().max(200),
+  times: z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)).max(8), mode: z.enum(["queue", "schedule", "draft"]), hashtags: z.string().max(200),
+  per_day: z.number().int().min(1).max(10), queue_max: z.number().int().min(1).max(10),
 }).strict();
 
 export const autopostGet = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {

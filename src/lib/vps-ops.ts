@@ -11,7 +11,7 @@ export function parseRedditUrl(url: string): { community: string; id: string } |
 export const tiktokPostSchema = z.object({
   agent_id: z.string().uuid(), job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/),
   authorized_channel_id: z.string(), text: z.string().min(1).max(2200),
-  mode: z.enum(["draft", "schedule", "publish"]), due_at: z.string().datetime().optional(),
+  mode: z.enum(["draft", "schedule", "publish", "queue"]), due_at: z.string().datetime().optional(),
 }).strict().superRefine((a, ctx) => {
   if (a.authorized_channel_id !== a.channel_id) ctx.addIssue({ code: "custom", message: "Подтвердите выбранный аккаунт" });
   if (a.mode === "schedule" && (!a.due_at || Date.parse(a.due_at) <= Date.now())) ctx.addIssue({ code: "custom", message: "Нужно будущее время UTC" });
@@ -31,7 +31,7 @@ export const VPS_OPS = {
   "buffer.check_post": z.object({ post_id: z.string().regex(/^[a-f0-9]{24}$/) }).strict(),
   // Explicit user click only; Buffer saves it as a draft (saveToDraft), never publishes.
   "buffer.create_draft": z.object({ channel_id: z.string().regex(/^[a-f0-9]{24}$/), text: z.string().min(1).max(2200), video_url: z.string().max(1000).regex(/^https:\/\/[^\s]+$/, "Нужна HTTPS ссылка на видео") }).strict(),
-  "buffer.ready_post": z.object({ job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/), authorized_channel_id: z.string(), text: z.string().min(1).max(2200), video_url: z.string().url().startsWith("https://"), mode: z.enum(["draft", "schedule", "publish"]), due_at: z.string().datetime().optional() }).strict().refine((a) => a.channel_id === a.authorized_channel_id && (a.mode === "schedule" ? !!a.due_at && Date.parse(a.due_at) > Date.now() : !a.due_at), "Нужно подтверждение аккаунта и корректное время"),
+  "buffer.ready_post": z.object({ job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/), authorized_channel_id: z.string(), text: z.string().min(1).max(2200), video_url: z.string().url().startsWith("https://"), mode: z.enum(["draft", "schedule", "publish", "queue"]), due_at: z.string().datetime().optional() }).strict().refine((a) => a.channel_id === a.authorized_channel_id && (a.mode === "schedule" ? !!a.due_at && Date.parse(a.due_at) > Date.now() : !a.due_at), "Нужно подтверждение аккаунта и корректное время"),
   // Packaging render (server-built args only): signed storage URLs, normalized layout boxes, ASS captions.
   "pack.render": z.object({
     src_url: z.string().max(3000).regex(/^https:\/\/\S+$/), upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/),
@@ -74,4 +74,10 @@ export function agentSupportsBuffer(version?: string | null): boolean {
 export function agentSupportsPack(version?: string | null): boolean {
   const m = /^(\d+)\.(\d+)/.exec(version ?? "");
   return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 5));
+}
+
+/** Buffer queue mode ("addToQueue" without draft) needs agent 1.6. */
+export function agentSupportsQueue(version?: string | null): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 6));
 }

@@ -10,9 +10,9 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 
-type Rule = { enabled: boolean; monitors: string[]; times: string[]; mode: "schedule" | "draft"; hashtags: string };
+type Rule = { enabled: boolean; monitors: string[]; times: string[]; mode: "queue" | "schedule" | "draft"; hashtags: string; per_day: number; queue_max: number };
 type Row = { row_key: string; data: any };
-const DEF: Rule = { enabled: false, monitors: [], times: ["13:00", "18:00", "21:30"], mode: "schedule", hashtags: "" };
+const DEF: Rule = { enabled: false, monitors: [], times: ["13:00", "18:00", "21:30"], mode: "queue", hashtags: "", per_day: 2, queue_max: 4 };
 const oslo = (iso: string) => new Date(iso).toLocaleString("ru-RU", { timeZone: "Europe/Oslo", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 export function AutopostPanel({ channels }: { channels: Row[] }) {
@@ -35,7 +35,7 @@ export function AutopostPanel({ channels }: { channels: Row[] }) {
     const accounts: Record<string, Rule> = {};
     for (const [k, r] of Object.entries(rules)) {
       const times = (timesText[k] ?? "").split(/[,\s]+/).filter(Boolean);
-      if (times.some((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))) { toast.error("Время в формате ЧЧ:ММ через запятую"); return; }
+      if (r.mode !== "queue" && times.some((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))) { toast.error("Время в формате ЧЧ:ММ через запятую"); return; }
       accounts[k] = { ...r, times };
     }
     setBusy(true);
@@ -50,8 +50,9 @@ export function AutopostPanel({ channels }: { channels: Row[] }) {
 
   if (!d) return <Panel title="Автопостинг"><p className="text-sm text-muted-foreground">Загрузка…</p></Panel>;
   const name = (k: string) => channels.find((c) => c.row_key === k)?.data?.name ?? k.slice(0, 6);
-  const upcoming = d.ledger.filter((l) => l.due_at && Date.parse(l.due_at) > Date.now()).sort((a, b) => Date.parse(a.due_at!) - Date.parse(b.due_at!));
-  const recent = d.ledger.filter((l) => !l.due_at || Date.parse(l.due_at) <= Date.now()).slice(0, 20);
+  const when = (l: any): string | null => l.buffer?.due_at ?? l.due_at ?? null; // Buffer's actual slot wins
+  const upcoming = d.ledger.filter((l: any) => l.buffer?.status !== "sent" && ((when(l) && Date.parse(when(l)!) > Date.now()) || (l.mode === "queue" && !l.buffer))).sort((a: any, b: any) => Date.parse(when(a) ?? "9999") - Date.parse(when(b) ?? "9999"));
+  const recent = d.ledger.filter((l: any) => !upcoming.includes(l)).slice(0, 20);
 
   return (
     <Panel title={<span className="flex items-center gap-2"><Bot className="h-4 w-4 text-primary" /> Автопостинг</span>}
@@ -78,12 +79,21 @@ export function AutopostPanel({ channels }: { channels: Row[] }) {
                       className={cn("rounded-full border px-2.5 py-1 text-xs", on ? "border-primary bg-primary/15 text-primary" : "border-border text-muted-foreground hover:text-foreground")}>{m.channel_title || m.input}</button>;
                   })}</div>
                 </div>
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <label className="space-y-1"><span className="label-xs">Время постов</span>
-                    <Input value={timesText[c.row_key] ?? ""} onChange={(e) => { setTimesText((x) => ({ ...x, [c.row_key]: e.target.value })); setDirty(true); }} placeholder="13:00, 18:00, 21:30" /></label>
-                  <div className="space-y-1"><span className="label-xs">Как публиковать</span>
-                    <Segmented value={r.mode} onChange={(v) => upd(c.row_key, { mode: v })} items={[{ key: "schedule", label: "Сам по расписанию" }, { key: "draft", label: "Черновик в Buffer" }]} /></div>
+                <div className="space-y-1"><span className="label-xs">Когда публиковать</span>
+                  <Segmented value={r.mode} onChange={(v) => upd(c.row_key, { mode: v })} items={[{ key: "queue", label: "Время Buffer" }, { key: "schedule", label: "Своё время" }, { key: "draft", label: "Черновик" }]} />
+                  <p className="text-[11px] text-muted-foreground">{r.mode === "queue" ? "Пост встаёт в очередь Buffer, время подбирает Buffer по вашей аудитории." : r.mode === "schedule" ? "Публикация точно в указанное время (Осло)." : "Черновик в Buffer — публикуете сами."}</p>
                 </div>
+                {r.mode === "queue" ? (
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1"><span className="label-xs">Постов в день</span>
+                      <Input inputMode="numeric" value={r.per_day} onChange={(e) => upd(c.row_key, { per_day: Math.max(1, Math.min(10, Number(e.target.value) || 1)) })} /></label>
+                    <label className="space-y-1"><span className="label-xs">Макс. в очереди</span>
+                      <Input inputMode="numeric" value={r.queue_max} onChange={(e) => upd(c.row_key, { queue_max: Math.max(1, Math.min(10, Number(e.target.value) || 1)) })} /></label>
+                  </div>
+                ) : (
+                  <label className="block space-y-1"><span className="label-xs">Время постов (Осло)</span>
+                    <Input value={timesText[c.row_key] ?? ""} onChange={(e) => { setTimesText((x) => ({ ...x, [c.row_key]: e.target.value })); setDirty(true); }} placeholder="13:00, 18:00, 21:30" /></label>
+                )}
                 <label className="block space-y-1"><span className="label-xs">Постоянные хэштеги</span>
                   <Input value={r.hashtags} onChange={(e) => upd(c.row_key, { hashtags: e.target.value })} placeholder="#стрим #dota2" /></label>
               </div>
@@ -117,11 +127,15 @@ function LedgerItem({ l, account }: { l: any; account: string }) {
   const c = l.command as { status?: string; result?: any; error?: string } | null;
   const st = l.state === "submitting" ? { t: "отправка…", tone: "info" as const }
     : !c ? { t: "в очереди", tone: "muted" as const }
-    : c.status === "done" ? { t: l.mode === "draft" ? "черновик в Buffer" : "в расписании Buffer", tone: "primary" as const }
+    : l.buffer?.status === "sent" ? { t: "опубликован", tone: "primary" as const }
+    : c.status === "done" ? { t: l.mode === "draft" ? "черновик в Buffer" : l.mode === "queue" ? "в очереди Buffer" : "в расписании Buffer", tone: "primary" as const }
     : c.status === "failed" ? { t: "ошибка", tone: "destructive" as const } : { t: "ждёт VPS", tone: "info" as const };
   return (
     <div className="rounded-md border border-border p-2 text-xs">
-      <div className="flex flex-wrap items-center gap-1.5"><b>@{account}</b>{l.due_at && <span className="text-muted-foreground">{oslo(l.due_at)}</span>}<Pill tone={st.tone}>{st.t}</Pill></div>
+      <div className="flex flex-wrap items-center gap-1.5"><b>@{account}</b>
+        {l.buffer?.sent_at ? <span className="text-muted-foreground">опубликован {oslo(l.buffer.sent_at)}</span> : (l.buffer?.due_at ?? l.due_at) ? <span className="text-muted-foreground">{oslo(l.buffer?.due_at ?? l.due_at)}</span> : l.mode === "queue" ? <span className="text-muted-foreground">время назначит Buffer</span> : null}
+        <Pill tone={st.tone}>{st.t}</Pill>
+        {typeof l.buffer?.external_link === "string" && l.buffer.external_link.startsWith("https://") && <a href={l.buffer.external_link} target="_blank" rel="noreferrer" className="text-primary underline">TikTok</a>}</div>
       {l.caption && <p className="mt-1 line-clamp-2 text-muted-foreground">{l.caption}</p>}
       {c?.error && <p className="mt-1 text-destructive">{c.error}</p>}
     </div>
