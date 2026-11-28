@@ -194,6 +194,11 @@ export function RecorderSetup() {
         </li>
         <li>Создайте токен и вставьте его в окно рекордера, когда он попросит. Новый токен: запуск с параметром <span className="font-mono">--reset-token</span>. macOS/Linux: <a className="underline" href="/recorder/recorder.py" download>recorder.py</a> (нужны Python 3, ffmpeg, streamlink).</li>
       </ol>
+      <div className="rounded-md border border-border p-2.5 text-xs">
+        <div className="font-medium text-foreground">Рекордер на VPS (служба inverk-recorder)</div>
+        <p className="mt-1 text-muted-foreground">Обновление до последней версии — одна команда по SSH; конфигурация и токен сохраняются, старый скрипт остаётся как .bak:</p>
+        <code className="mt-1.5 block break-all rounded bg-background/60 px-2 py-1.5 font-mono">curl -fsSL {typeof window !== "undefined" ? window.location.origin : "https://inverk-clips.lovable.app"}/recorder/update-vps.sh | sudo bash</code>
+      </div>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" onClick={async () => { try { setToken((await mkToken()).token); } catch (e) { toast.error((e as Error).message); } }}>Токен рекордера</Button>
         <Button size="sm" variant="secondary" onClick={async () => { try { setToken((await philToken()).token); } catch (e) { toast.error((e as Error).message); } }}>Токен Фила для чтения клипов</Button>
