@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, re, sqlite3, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.3"
+VERSION = "1.4"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -146,6 +146,7 @@ def op_restart(c, a):
 # ---------- Buffer (GraphQL only, https://api.buffer.com) ----------
 BUFFER_URL = "https://api.buffer.com"
 BUFFER_REFRESH_S = int(os.environ.get("INVERK_BUFFER_REFRESH_S", "7200"))  # automatic refresh: 12 requests/day
+BUFFER_MIN_GAP_S = int(os.environ.get("INVERK_BUFFER_MIN_GAP_S", "600"))  # no refresh closer than this, manual or automatic
 BUFFER_BACKOFF_MIN_S, BUFFER_BACKOFF_MAX_S = 900, 86400
 WINDOW_S = {"15m": 900, "24h": 86400, "1d": 86400, "30d": 86400}  # 30-day window: re-probe daily, never sooner
 def buffer_key(c):
@@ -178,10 +179,27 @@ def parse_reset(v):
 def rate_headers(h):
     return {k: h.get("RateLimit-" + k.capitalize()) for k in ("limit", "remaining", "reset")} if h else {}
 
+def key_fingerprint(c):
+    import hashlib
+    try: return hashlib.sha256(buffer_key(c).encode()).hexdigest()[:16]
+    except Exception: return None
+
+def sync_key(c):
+    """Limits belong to the API key: when buffer.key is replaced, forget the old key's backoff and caches."""
+    fp = key_fingerprint(c); b = load_buf()
+    if fp and b.get("key_fp") != fp:
+        b = {"key_fp": fp, "last_refresh_at": b.get("last_refresh_at", 0)} if b.get("key_fp") else {**b, "key_fp": fp}
+        save_buf(b)
+
 def backoff_until():
     """Epoch seconds until which no Buffer request may be made (0 when free)."""
     u = load_buf().get("backoff_until", 0)
     return u if u > time.time() else 0
+
+def refresh_due(min_gap=BUFFER_MIN_GAP_S):
+    """Seconds to wait before the next refresh may run (0 = allowed). Persisted, so restarts cannot trigger extra calls."""
+    last = load_buf().get("last_refresh_at", 0)
+    return max(0, last + min_gap - time.time())
 
 def note_429(headers, body):
     b = load_buf(); now = time.time()
@@ -248,7 +266,13 @@ def mirror_buffer(c, tok):
     def fail(msg, extra=None): call(c, {"action": "mirror", "kind": "buffer:error", "rows": [{"key": "last", "data": {"error": msg[:300], **(extra or {})}}], "full": True}, tok)
     try: buffer_key(c)
     except Exception as e: return fail(f"buffer.key: {type(e).__name__}")
-    b = load_buf(); now = time.time()
+    sync_key(c)
+    wait = refresh_due()
+    if wait > 0: return {"ok": True, "skipped": True, "note": f"Buffer refreshed recently; next refresh allowed in {int(wait // 60) + 1} min"}
+    if backoff_until():
+        bb = load_buf(); msg = f"Buffer API: HTTP 429 (limit {bb.get('window') or '?'}), next attempt after {iso(bb['backoff_until'])}"
+        fail(msg, {"retry_at": iso(bb["backoff_until"]), "window": bb.get("window")}); raise BufferRateLimited(msg)
+    b = load_buf(); now = time.time(); b["last_refresh_at"] = now; save_buf(b)
     try:
         orgs = b.get("orgs") if now - b.get("orgs_at", 0) < 86400 else None
         if not orgs:
@@ -334,11 +358,16 @@ def op_ready_post(c, a, cmd_id, st):
 
 def op_check_post(c, a, tok):
     if not re.fullmatch(r"[a-f0-9]{24}", a.get("post_id", "")): raise RuntimeError("invalid Buffer post ID")
+    cache = load_buf().get("checks", {}); hit = cache.get(a["post_id"])
+    if hit and time.time() - hit["t"] < BUFFER_MIN_GAP_S: return {**hit["r"], "cached": True}  # repeated status checks cost nothing
     n = gql(c, "query Status($id: PostId!) { post(input: {id: $id}) { id status channelId text dueAt sentAt externalLink error { message } } }", {"id": a["post_id"]})["post"]
     if not n: raise RuntimeError("Buffer post not found")
     data = {"channel": n.get("channelId"), "status": n.get("status"), "text": (n.get("text") or "")[:2200], "due_at": n.get("dueAt"), "sent_at": n.get("sentAt"), "external_link": n.get("externalLink"), "error": (n.get("error") or {}).get("message")}
     # Return the actual status without replacing cached metrics/assets with a partial lookup.
-    return {"post_id": n["id"], **data, "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    r = {"post_id": n["id"], **data, "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    b = load_buf(); checks = {k: v for k, v in b.get("checks", {}).items() if time.time() - v["t"] < BUFFER_MIN_GAP_S}
+    checks[n["id"]] = {"t": time.time(), "r": r}; b["checks"] = checks; save_buf(b)
+    return r
 
 # ---------- loop ----------
 def run_op(c, tok, cmd, st):
@@ -365,7 +394,8 @@ def run_op(c, tok, cmd, st):
 def main_loop():
     c = conf(); tok = token()
     if not tok: sys.exit("not paired: run  inverk-agent pair <CODE>")
-    st = load_state(); last_ts = st.get("last_server_ts"); next_db = 0; next_buf = 0; mtime = None
+    st = load_state(); last_ts = st.get("last_server_ts"); next_db = 0; mtime = None
+    next_buf = load_buf().get("last_refresh_at", 0) + BUFFER_REFRESH_S  # a restart never forces an extra Buffer call
     log("agent", VERSION, "->", c["server"])
     while True:
         t0 = time.time()
@@ -379,6 +409,8 @@ def main_loop():
             if time.time() >= next_db or m != mtime: mirror_db(c, tok); mtime = m; next_db = time.time() + 300
             if time.time() >= next_buf:
                 next_buf = time.time() + BUFFER_REFRESH_S  # set first: a failing refresh must not retry every 30 s
+                try: sync_key(c)
+                except Exception: pass
                 if not backoff_until():
                     try: mirror_buffer(c, tok)
                     except Exception as e: log("buffer:", e)

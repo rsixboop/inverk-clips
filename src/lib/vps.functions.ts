@@ -24,8 +24,12 @@ export const enqueueVpsOp = createServerFn({ method: "POST" }).middleware([requi
     const db = await admin();
     const { data: a } = await db.from("vps_agents").select("id").eq("id", data.agent_id).eq("user_id", context.userId).is("revoked_at", null).maybeSingle();
     if (!a) throw new Error("VPS не подключён");
+    // Buffer reads are rate limited per plan: whatever key the client sends, at most one refresh/status check per 10 minutes.
+    const bucket = Math.floor(Date.now() / 600_000);
+    const idem_key = v.op === "buffer.refresh" ? `buffer.refresh:${a.id}:${bucket}`
+      : v.op === "buffer.check_post" ? `buffer.status:${a.id}:${String(v.args["post_id"])}:${bucket}` : data.idem_key;
     // Idempotent: the same idem_key never creates a second command.
-    const { error } = await db.from("vps_commands").upsert({ user_id: context.userId, agent_id: a.id, op: v.op, args: v.args as never, idem_key: data.idem_key }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
+    const { error } = await db.from("vps_commands").upsert({ user_id: context.userId, agent_id: a.id, op: v.op, args: v.args as never, idem_key }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
     if (error) throw new Error(error.message);
     return { ok: true };
   });

@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { tiktokPostSchema, tiktokIdemKey, agentSupportsBuffer } from "@/lib/vps-ops";
 
+/** Buffer is rate limited per plan: refreshes and status checks are deduplicated per 10-minute window (the agent enforces the same gap). */
+const BUFFER_GAP_MS = 10 * 60_000;
+
 export const bufferAgentSchema = z.object({ agent_id: z.string().uuid() }).strict();
 export const bufferStatusSchema = z.object({ agent_id: z.string().uuid(), command_id: z.string().uuid().optional(), post_id: z.string().regex(/^[a-f0-9]{24}$/).optional() }).strict();
 
@@ -14,7 +17,7 @@ export async function bufferOperation(owner: string, operation: string, input: u
     const status = bufferStatusSchema.parse(input);
     if (status.post_id) {
       if (!agentSupportsBuffer(agent.agent_version)) throw Error("Нужен VPS агент 1.2 или новее");
-      const idem_key = `buffer.status:${agent.id}:${status.post_id}:${Math.floor(Date.now() / 60_000)}`;
+      const idem_key = `buffer.status:${agent.id}:${status.post_id}:${Math.floor(Date.now() / BUFFER_GAP_MS)}`;
       const { error } = await db.from("vps_commands").upsert({ user_id: owner, agent_id: agent.id, op: "buffer.check_post", args: { post_id: status.post_id }, idem_key }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
       if (error) throw Error("Проверка Buffer недоступна");
       const { data: command } = await db.from("vps_commands").select("id,status,result,error").eq("user_id", owner).eq("idem_key", idem_key).single();
@@ -31,7 +34,7 @@ export async function bufferOperation(owner: string, operation: string, input: u
   }
   const post = operation === "tiktokPost" ? tiktokPostSchema.parse(input) : null;
   if (post && (!agentSupportsBuffer(agent.agent_version) || !agent.last_seen_at || Date.now() - Date.parse(agent.last_seen_at) > 75_000)) throw Error("Нужен онлайн VPS агент 1.2 или новее");
-  const idem_key = post ? tiktokIdemKey(post) : `buffer.refresh:${agent.id}:${Math.floor(Date.now() / 60_000)}`;
+  const idem_key = post ? tiktokIdemKey(post) : `buffer.refresh:${agent.id}:${Math.floor(Date.now() / BUFFER_GAP_MS)}`;
   const { data: existing } = await db.from("vps_commands").select("id,status,args").eq("user_id", owner).eq("idem_key", idem_key).maybeSingle();
   if (existing) {
     const args = existing.args as Record<string, unknown>;

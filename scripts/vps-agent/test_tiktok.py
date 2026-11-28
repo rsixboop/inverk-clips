@@ -45,6 +45,9 @@ class TikTok(unittest.TestCase):
         with patch.object(A, "gql", side_effect=gql), patch.object(A, "call", side_effect=call), patch.object(A, "buffer_key", return_value="test"):
             r = A.mirror_buffer({}, "test")
             self.assertEqual(len(queries), 3)  # orgs + field discovery + ONE combined org query
+            self.assertTrue(A.mirror_buffer({}, "test").get("skipped"))  # within the 10-min gap: no request at all
+            self.assertEqual(len(queries), 3)
+            b = A.load_buf(); b["last_refresh_at"] -= A.BUFFER_MIN_GAP_S + 1; A.save_buf(b)
             A.mirror_buffer({}, "test")
             self.assertEqual(len(queries), 4)  # cached orgs/fields: a later refresh costs exactly one request
         self.assertEqual(r["posts"], 3)
@@ -89,5 +92,33 @@ class TikTok(unittest.TestCase):
             r = A.op_check_post({}, {"post_id": CHANNEL}, "test")
         self.assertTrue(gql.call_args.args[1].startswith("query Status"))
         self.assertEqual(r["status"], "error"); self.assertEqual(r["error"], "disconnected")
+
+    def test_manual_refresh_spam_costs_one_request(self):
+        calls = []
+        def gql(c, q, v=None, timeout=30):
+            calls.append(q)
+            if q == A.Q_ORGS: return {"account": {"organizations": [{"id": "o1"}]}}
+            if q == A.Q_CHANNEL_FIELDS: return {"__type": {"fields": []}}
+            return {"channels": [], **{s: {"edges": []} for s in A.POST_STATUSES}}
+        with patch.object(A, "gql", side_effect=gql), patch.object(A, "call"), patch.object(A, "buffer_key", return_value="k"):
+            st = {"done": {}}
+            for i in range(20): A.run_op({}, "t", {"id": f"r{i}", "op": "buffer.refresh", "args": {}}, st)
+        self.assertEqual(len(calls), 3)
+    def test_restart_does_not_force_refresh(self):
+        b = A.load_buf(); b["last_refresh_at"] = A.time.time(); A.save_buf(b)
+        self.assertGreater(A.refresh_due(), 0)
+        self.assertGreater(A.load_buf()["last_refresh_at"] + A.BUFFER_REFRESH_S, A.time.time() + 3600)
+    def test_new_key_clears_old_backoff(self):
+        with patch.object(A, "buffer_key", return_value="old"): A.sync_key({})
+        A.note_429({"RateLimit-Reset": "2099-01-01T00:00:00Z"}, b"")
+        self.assertTrue(A.backoff_until())
+        with patch.object(A, "buffer_key", return_value="old"): A.sync_key({})
+        self.assertTrue(A.backoff_until())  # same key: backoff kept
+        with patch.object(A, "buffer_key", return_value="new"): A.sync_key({})
+        self.assertFalse(A.backoff_until())  # replaced key: fresh limits
+    def test_status_checks_are_cached(self):
+        with patch.object(A, "gql", return_value={"post": {"id": CHANNEL, "status": "sent"}}) as gql:
+            A.op_check_post({}, {"post_id": CHANNEL}, "t"); r = A.op_check_post({}, {"post_id": CHANNEL}, "t")
+        self.assertEqual(gql.call_count, 1); self.assertTrue(r["cached"])
 
 if __name__ == "__main__": unittest.main()
