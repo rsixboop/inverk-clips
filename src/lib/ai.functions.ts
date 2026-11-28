@@ -99,3 +99,20 @@ export const benchRun = createServerFn({ method: "POST" }).middleware([requireSu
     await db.from("provider_configs").update({ settings: { ...it, ...result } as never, updated_at: new Date().toISOString() }).eq("user_id", context.userId).eq("provider", key);
     return { ok: true, status: result["status"] };
   });
+
+// ---------- clip packaging (layout + captions, rendered on the VPS) ----------
+export const packClip = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ job_id: z.string().uuid() }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { requestPack, drainPacks } = await import("@/server/pack.server");
+    const s = await requestPack(context.userId, data.job_id);
+    await drainPacks(8_000, context.userId).catch(() => undefined);
+    return { state: s.state };
+  });
+
+/** Pack states for the owner; also advances due rows (an open Clips tab drives packaging between cron ticks). */
+export const packStates = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
+  const { listPacks, drainPacks } = await import("@/server/pack.server");
+  await drainPacks(10_000, context.userId).catch(() => undefined);
+  return listPacks(context.userId);
+});

@@ -14,6 +14,9 @@ const POST_ROLL_WAIT_MS = 30_000;
 const MAX_ATTEMPTS = 3, CLAIM_MS = 15 * 60_000, MAX_BYTES = 80 * 1024 * 1024;
 
 /** PUT proxy for a claimed highlight's MP4. Authenticated by the unguessable per-claim UUID (single highlight, live claim only). */
+/** 16:9 original stored beside the vertical clip: <name>.master.mp4 */
+export const masterPath = (p: string) => p.replace(/\.mp4$/i, "") + ".master.mp4";
+
 export async function handleUpload(request: Request): Promise<Response> {
   const fail = (stage: string, status: number, msg: string) => Response.json({ error: `${stage}: ${msg}`, stage }, { status });
   const u = new URL(request.url); const id = u.searchParams.get("upload") ?? "", claim = u.searchParams.get("claim") ?? "";
@@ -27,7 +30,9 @@ export async function handleUpload(request: Request): Promise<Response> {
   if (len > MAX_BYTES) return fail("upload_size", 413, "file too large");
   const buf = await request.arrayBuffer();
   if (buf.byteLength < 1000 || buf.byteLength > MAX_BYTES) return fail("upload_size", 413, `bad size ${buf.byteLength}`);
-  const { error } = await db.storage.from("outputs").upload(h.output_path, buf, { contentType: "video/mp4", upsert: true });
+  // kind=master: the recorder's 16:9 original of the same span (recorder ≥2.6), kept next to the vertical clip for packaging.
+  const target = u.searchParams.get("kind") === "master" ? masterPath(h.output_path) : h.output_path;
+  const { error } = await db.storage.from("outputs").upload(target, buf, { contentType: "video/mp4", upsert: true });
   if (error) return fail("upload_storage", 502, error.message.replace(/token=[^&\s]+/g, "token=***").slice(0, 200));
   return Response.json({ ok: true, bytes: buf.byteLength });
 }
@@ -138,7 +143,8 @@ export async function handleWorker(request: Request): Promise<Response> {
       if (!ok) continue;
       // Upload goes through this app (same host the recorder already reaches): storage's edge rejects the
       // default Python-urllib User-Agent with 403 "error code: 1010", which broke recorder <=2.3 uploads.
-      out.push({ ...h, claim, upload_url: `${new URL(request.url).origin}/api/public/live/worker?upload=${h.id}&claim=${claim}` });
+      const upload_url = `${new URL(request.url).origin}/api/public/live/worker?upload=${h.id}&claim=${claim}`;
+      out.push({ ...h, claim, upload_url, master_upload_url: `${upload_url}&kind=master` });
     }
     return Response.json({ highlights: out });
   }

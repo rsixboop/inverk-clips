@@ -1,20 +1,22 @@
 import { useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
-import { Download, Copy, Play, Radio, FolderOpen, Clapperboard, MessageSquare, Mic } from "lucide-react";
+import { Download, Copy, Play, Radio, FolderOpen, Clapperboard, MessageSquare, Mic, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getOutputUrl } from "@/lib/jobs.functions";
 import { Pill, fmtAgo } from "@/components/layout/Page";
-import type { Clip } from "./useClips";
+import type { Clip, PackInfo } from "./useClips";
 
 const SRC = {
   live: { label: "Эфир", icon: Radio },
   folder: { label: "Папка", icon: FolderOpen },
   render: { label: "Ролик", icon: Clapperboard },
+  pack: { label: "Упаковано", icon: Wand2 },
 } as const;
+const PACK_LABEL: Record<string, string> = { new: "в очереди", transcribe_submitting: "речь…", transcribing: "речь…", layout: "раскладка…", render: "ждёт VPS", rendering: "рендер на VPS…", verify: "проверка…", done: "упакован", failed: "ошибка" };
 
 /** One ready MP4. The video is signed and loaded only when the user presses play, so a long grid stays cheap. */
-export function ClipCard({ clip }: { clip: Clip }) {
+export function ClipCard({ clip, pack, onPack }: { clip: Clip; pack?: PackInfo | undefined; onPack?: ((jobId: string) => void) | undefined }) {
   const sign = useServerFn(getOutputUrl);
   const [url, setUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -42,7 +44,7 @@ export function ClipCard({ clip }: { clip: Clip }) {
           </button>
         )}
         <div className="pointer-events-none absolute left-2 top-2 flex gap-1">
-          <Pill tone={clip.source === "render" ? "info" : "primary"}><S.icon className="h-3 w-3" />{S.label}</Pill>
+          <Pill tone={clip.source === "render" ? "info" : clip.source === "pack" ? "warning" : "primary"}><S.icon className="h-3 w-3" />{S.label}</Pill>
           {clip.trigger && <Pill>{clip.trigger === "speech" ? <><Mic className="h-3 w-3" />речь</> : <><MessageSquare className="h-3 w-3" />чат</>}</Pill>}
         </div>
       </div>
@@ -53,8 +55,12 @@ export function ClipCard({ clip }: { clip: Clip }) {
             {[clip.channel, fmtAgo(clip.at), j.output_bytes ? `${(j.output_bytes / 1048576).toFixed(1)} МБ` : null, clip.chatters ? `${clip.chatters} зрит.` : null].filter(Boolean).join(" · ")}
           </div>
         </div>
+        {pack && <p className={`truncate text-[11px] ${pack.state === "failed" ? "text-destructive" : "text-muted-foreground"}`} title={pack.error ?? pack.note ?? ""}>Упаковка: {PACK_LABEL[pack.state] ?? pack.state}{pack.error ? ` · ${pack.error}` : pack.note ? ` · ${pack.note}` : ""}</p>}
         <div className="mt-auto flex gap-1.5">
           <Button size="sm" className="flex-1" onClick={download}><Download className="h-4 w-4" /> MP4</Button>
+          {onPack && clip.source === "live" && (!pack || pack.state === "failed" || pack.state === "done") && (
+            <Button size="sm" variant="secondary" title={pack?.state === "done" ? "Упаковать заново" : "Вебка сверху, игра снизу, субтитры"} onClick={() => onPack(j.id)}><Wand2 className="h-4 w-4" /></Button>
+          )}
           {j.caption && <Button size="sm" variant="secondary" title="Скопировать подпись" onClick={() => { navigator.clipboard.writeText(j.caption ?? ""); toast.success("Подпись скопирована"); }}><Copy className="h-4 w-4" /></Button>}
         </div>
       </div>

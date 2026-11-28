@@ -9,15 +9,15 @@
 - Executes only allowlisted operations; each command id runs at most once. TikTok posting requires explicit account authorization.
 Stdlib only.
 """
-import json, os, re, sqlite3, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
+import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.4"
+VERSION = "1.5"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
             "buffer_key": "/var/lib/inverk-studio/buffer.key", "units": [], "unit_glob": "inverk*",
             "rows_per_table": 500}
-OPS = {"reddit.add", "collect.set", "service.restart", "sync.now", "buffer.refresh", "buffer.check_post", "buffer.create_draft", "buffer.ready_post"}
+OPS = {"reddit.add", "collect.set", "service.restart", "sync.now", "buffer.refresh", "buffer.check_post", "buffer.create_draft", "buffer.ready_post", "pack.render"}
 
 def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -369,6 +369,96 @@ def op_check_post(c, a, tok):
     checks[n["id"]] = {"t": time.time(), "r": r}; b["checks"] = checks; save_buf(b)
     return r
 
+# ---------- clip packaging: vertical layout (webcam top / game bottom) + burned captions, rendered with local ffmpeg ----------
+PACK_MAX_IN = 300 * 1024 * 1024
+# Storage's edge rejects non-browser user agents (Cloudflare 1010), as seen with the recorder's urllib default.
+PACK_UA = "Mozilla/5.0 (X11; Linux x86_64) inverk-agent"
+CAM_H, GAME_H = 700, 1220  # 1080 wide; CAM_H + GAME_H = 1920
+pack_q = queue.Queue(); pack_busy = set(); pack_lock = threading.Lock()
+
+def ffmpeg_info():
+    exe = shutil.which("ffmpeg")
+    if not exe: return {"ffmpeg": False, "libass": False}
+    try: libass = " subtitles " in subprocess.run([exe, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=20).stdout
+    except Exception: libass = False
+    return {"ffmpeg": True, "libass": libass}
+FF_INFO = None
+
+def _box(b):
+    if b is None: return None
+    if not (isinstance(b, list) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b)): raise RuntimeError("bad layout box")
+    x, y, w, h = (float(v) for v in b)
+    if not (0 <= x < 1 and 0 <= y < 1 and 0.03 <= w <= 1 and 0.03 <= h <= 1 and x + w <= 1.001 and y + h <= 1.001): raise RuntimeError("layout box out of range")
+    return x, y, w, h
+
+def _crop(b):
+    x, y, w, h = b
+    return f"crop=trunc(iw*{w:.4f}/2)*2:trunc(ih*{h:.4f}/2)*2:trunc(iw*{x:.4f}/2)*2:trunc(ih*{y:.4f}/2)*2"
+
+def pack_filter(src_kind, cam, game, subs, fx=0.5):
+    """16:9 frame [f] → 1080x1920. src_kind 'vertical' = an old blurred-band clip: take the centered 16:9 band first."""
+    pre = "crop=iw:trunc(iw*9/32)*2:0:trunc((ih-iw*9/16)/4)*2," if src_kind == "vertical" else ""
+    sub = ",subtitles=filename=pack.ass" if subs else ""
+    if cam:
+        return (f"[0:v]{pre}setsar=1,split=2[f1][f2];"
+                f"[f1]{_crop(cam)},scale={1080}:{CAM_H}:force_original_aspect_ratio=increase,crop=1080:{CAM_H}[top];"
+                f"[f2]{_crop(game)},scale=1080:{GAME_H}:force_original_aspect_ratio=increase,crop=1080:{GAME_H}:(iw-1080)*{fx:.3f}:(ih-{GAME_H})/2[bot];"
+                f"[top][bot]vstack=inputs=2{sub},format=yuv420p[v]")
+    return (f"[0:v]{pre}setsar=1,split=2[f1][f2];"
+            "[f1]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:2,eq=brightness=-0.12[bg];"
+            f"[f2]{_crop(game)},crop=w='min(iw,ih)':h='min(iw,ih)':x='(iw-min(iw,ih))*{fx:.3f}':y='(ih-min(iw,ih))/2',scale=1080:1080[fg];"
+            f"[bg][fg]overlay=0:420{sub},format=yuv420p[v]")
+
+def _download(url, path):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": PACK_UA}), timeout=120) as r, open(path, "wb") as f:
+        n = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk: break
+            n += len(chunk)
+            if n > PACK_MAX_IN: raise RuntimeError("source too large")
+            f.write(chunk)
+    return n
+
+def pack_render(a):
+    if not a["src_url"].startswith("https://") or not a["upload_url"].startswith("https://"): raise RuntimeError("bad urls")
+    if a.get("src_kind") not in ("vertical", "master"): raise RuntimeError("bad src_kind")
+    cam, game = _box(a.get("cam")), _box(a.get("game")) or (0.0, 0.0, 1.0, 1.0)
+    fx = float(a.get("game_fx", 0.5))
+    if not 0 <= fx <= 1: raise RuntimeError("bad game_fx")
+    ff = shutil.which("ffmpeg")
+    if not ff: raise RuntimeError("ffmpeg not installed on VPS: sudo apt-get install -y ffmpeg")
+    with tempfile.TemporaryDirectory(prefix="inverk-pack-") as t:
+        src = os.path.join(t, "src.mp4"); out = os.path.join(t, "out.mp4")
+        size = _download(a["src_url"], src)
+        subs = bool(a.get("ass"))
+        if subs:
+            with open(os.path.join(t, "pack.ass"), "w", encoding="utf-8") as f: f.write(a["ass"])
+        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", "src.mp4", "-filter_complex", pack_filter(a["src_kind"], cam, game, subs, fx),
+               "-map", "[v]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-r", "30",
+               "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "out.mp4"]
+        t0 = time.time()
+        r = subprocess.run(cmd, cwd=t, capture_output=True, timeout=900)
+        if r.returncode: raise RuntimeError("ffmpeg: " + r.stderr.decode("utf-8", "replace")[-300:])
+        with open(out, "rb") as f: data = f.read()
+        req = urllib.request.Request(a["upload_url"], data=data, method="PUT", headers={"content-type": "video/mp4", "x-upsert": "true", "user-agent": PACK_UA})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp: resp.read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"upload HTTP {e.code}: " + re.sub(r"token=[^&\s]+", "token=***", e.read()[:150].decode("utf-8", "replace"))) from None
+        return {"bytes": len(data), "src_bytes": size, "render_s": round(time.time() - t0, 1), "layout": "cam" if cam else "game", "captions": subs}
+
+def pack_worker(c, tok):
+    """One render at a time in the background so heartbeats and other commands keep flowing during ffmpeg."""
+    while True:
+        cmd = pack_q.get()
+        try: out = {"status": "done", "result": pack_render(cmd.get("args") or {})}
+        except Exception as e: out = {"status": "failed", "error": f"{type(e).__name__}: {e}"[:400]}
+        for _ in range(3):
+            try: call(c, {"action": "result", "id": cmd["id"], **out}, tok); break
+            except Exception: time.sleep(10)
+        with pack_lock: pack_busy.discard(cmd["id"])
+
 # ---------- loop ----------
 def run_op(c, tok, cmd, st):
     if cmd["id"] in st["done"]: return st["done"][cmd["id"]]  # already executed: report the same outcome again
@@ -397,13 +487,21 @@ def main_loop():
     st = load_state(); last_ts = st.get("last_server_ts"); next_db = 0; mtime = None
     next_buf = load_buf().get("last_refresh_at", 0) + BUFFER_REFRESH_S  # a restart never forces an extra Buffer call
     log("agent", VERSION, "->", c["server"])
+    threading.Thread(target=pack_worker, args=(c, tok), daemon=True).start()
     while True:
         t0 = time.time()
         try:
-            info = {"db": os.path.exists(c["db"]), "buffer_key": os.path.exists(c["buffer_key"]), "host": os.uname().nodename}
+            global FF_INFO
+            if FF_INFO is None: FF_INFO = ffmpeg_info()
+            info = {"db": os.path.exists(c["db"]), "buffer_key": os.path.exists(c["buffer_key"]), "host": os.uname().nodename, **FF_INFO, "pack_queue": pack_q.qsize() + len(pack_busy)}
             r = call(c, {"action": "heartbeat", "version": VERSION, "last_server_ts": last_ts, "services": services(c), "info": info}, tok)
             last_ts = r.get("server_ts"); st["last_server_ts"] = last_ts; save_state(st)
             for cmd in r.get("commands", []):
+                if cmd.get("op") == "pack.render":
+                    with pack_lock:
+                        if cmd["id"] in pack_busy: continue  # already queued/rendering (server resends after 2 min)
+                        pack_busy.add(cmd["id"])
+                    pack_q.put(cmd); continue
                 out = run_op(c, tok, cmd, st); call(c, {"action": "result", "id": cmd["id"], **out}, tok)
             m = os.path.getmtime(c["db"]) if os.path.exists(c["db"]) else None
             if time.time() >= next_db or m != mtime: mirror_db(c, tok); mtime = m; next_db = time.time() + 300

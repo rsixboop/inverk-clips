@@ -16,12 +16,12 @@ type Row = { kind: string; row_key: string; data: any; updated_at: string };
 type Mode = "draft" | "schedule" | "publish";
 /** Buffer connects social accounts only in its own UI (the API publishes to already connected channels). */
 const BUFFER_CHANNELS_URL = "https://account.buffer.com/channels";
-const LATEST_AGENT = "1.4";
+const LATEST_AGENT = "1.5";
 const UPDATE_CMD = "curl -fsSL https://inverk-clips.lovable.app/vps/update.sh | sudo bash";
 
 function agentLatest(v?: string | null) {
   const m = /^(\d+)\.(\d+)/.exec(v ?? ""); if (!m) return false;
-  return Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 4);
+  return Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 5);
 }
 
 export function TikTokPanel({ agentId, version, rows }: { agentId: string; version: string | null; rows: Row[] }) {
@@ -55,7 +55,7 @@ export function TikTokPanel({ agentId, version, rows }: { agentId: string; versi
       {/* Health strip */}
       <div className="grid gap-3 md:grid-cols-3">
         <HealthCard ok={agentLatest(version)} title={`Агент VPS ${version ?? "?"}`}
-          text={agentLatest(version) ? "Актуальная версия: не чаще 1 запроса к Buffer в 10 мин, авто раз в 2 ч." : `Нужна версия ${LATEST_AGENT}: защита лимита Buffer при перезапусках и повторных нажатиях.`} />
+          text={agentLatest(version) ? "Актуальная версия: бережёт лимит Buffer и рендерит упаковку клипов." : `Нужна версия ${LATEST_AGENT}: рендер упаковки клипов и защита лимита Buffer.`} />
         <HealthCard ok={!rateLimited} warn={rateLimited} title={rateLimited ? "Лимит Buffer исчерпан" : "Buffer API доступен"}
           text={rateLimited ? (limited ? `Запросы снова будут после ${fmtDateTime(retryAt)}.` : "Buffer отвечает 429. После обновления агента он сам дождётся сброса лимита.") : rate?.remaining != null ? `Осталось запросов: ${rate.remaining}${rate.limit ? ` из ${rate.limit}` : ""}.` : "Ошибок нет."} />
         <HealthCard ok={!!lastSync && Date.now() - Date.parse(lastSync) < 6 * 3600_000} title="Данные аккаунтов"

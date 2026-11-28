@@ -1,10 +1,14 @@
 import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
+import { toast } from "sonner";
+import { packClip, packStates } from "@/lib/ai.functions";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Film, Search } from "lucide-react";
 import { AppShell } from "@/components/studio/AppShell";
 import { PageHeader, EmptyState, Segmented } from "@/components/layout/Page";
 import { ClipCard } from "@/components/clips/ClipCard";
-import { useClips, type ClipSource } from "@/components/clips/useClips";
+import { useClips, type ClipSource, type PackInfo } from "@/components/clips/useClips";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 
@@ -24,6 +28,14 @@ const PAGE = 24;
 
 function Clips() {
   const { clips, loading } = useClips();
+  const qc = useQueryClient(); const states = useServerFn(packStates); const pack = useServerFn(packClip);
+  // Polling also advances packaging between cron ticks while this page is open.
+  const packs = useQuery({ queryKey: ["packs"], queryFn: () => states(), refetchInterval: (q) => ((q.state.data ?? []) as PackInfo[]).some((p) => !["done", "failed"].includes(p.state)) ? 8000 : 60000 }).data as PackInfo[] | undefined;
+  const packBy = useMemo(() => new Map((packs ?? []).map((p) => [p.src_job, p])), [packs]);
+  async function onPack(jobId: string) {
+    try { await pack({ data: { job_id: jobId } }); toast.success("Упаковка запущена: речь → раскладка → рендер на VPS"); qc.invalidateQueries({ queryKey: ["packs"] }); }
+    catch (e) { toast.error((e as Error).message); }
+  }
   const [filter, setFilter] = useState<Filter>("all");
   const [period, setPeriod] = useState<Period>("all");
   const [channel, setChannel] = useState("");
@@ -46,7 +58,7 @@ function Clips() {
       <div className="mb-4 flex flex-col gap-2 lg:flex-row lg:items-center">
         <Segmented value={filter} onChange={(v) => { setFilter(v); setShown(PAGE); }} items={[
           { key: "all", label: `Все · ${count("all")}` }, { key: "live", label: `Эфиры · ${count("live")}` },
-          { key: "folder", label: `Папка · ${count("folder")}` }, { key: "render", label: `Ролики · ${count("render")}` },
+          { key: "pack", label: `Упакованные · ${count("pack")}` }, { key: "folder", label: `Папка · ${count("folder")}` }, { key: "render", label: `Ролики · ${count("render")}` },
         ]} />
         <Segmented value={period} onChange={(v) => { setPeriod(v); setShown(PAGE); }} items={[{ key: "24h", label: "24 ч" }, { key: "7d", label: "7 дней" }, { key: "all", label: "Всё время" }]} />
         <div className="flex flex-1 gap-2">
@@ -70,7 +82,7 @@ function Clips() {
       ) : (
         <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {list.slice(0, shown).map((c) => <ClipCard key={c.job.id} clip={c} />)}
+            {list.slice(0, shown).map((c) => <ClipCard key={c.job.id} clip={c} pack={packBy.get(c.job.id)} onPack={onPack} />)}
           </div>
           {list.length > shown && <div className="mt-4 text-center"><Button variant="secondary" size="sm" onClick={() => setShown((n) => n + PAGE)}>Показать ещё · осталось {list.length - shown}</Button></div>}
         </>

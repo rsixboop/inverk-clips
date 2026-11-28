@@ -11,7 +11,7 @@ Windows: start inverk-recorder.bat (downloaded from Sources). Others: INVERK_URL
 """
 import base64, calendar, csv, getpass, glob, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
-VERSION = "2.5"
+VERSION = "2.6"
 SEG, PRE, POST = 10, 20, 15
 KEEP_S = int(os.environ.get("INVERK_KEEP_SECONDS", "900"))
 IS_WIN = os.name == "nt"
@@ -294,6 +294,13 @@ def render(inp_args, seek, dur, out):
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", "30", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out]
     subprocess.run(cmd, check=True, timeout=600, creationflags=NOWIN, capture_output=True)
 
+MASTER_VF = "scale='min(1920,iw)':-2"
+def render_master(inp_args, seek, dur, out):
+    """16:9 original of the same span (≤1080p) for the server's packaging stage: crisp webcam/game crops."""
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *inp_args, "-ss", f"{seek:.3f}", "-t", f"{dur:.3f}", "-vf", MASTER_VF, "-map", "0:v:0", "-map", "0:a:0",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-r", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out]
+    subprocess.run(cmd, check=True, timeout=600, creationflags=NOWIN, capture_output=True)
+
 def iso_ts(s): return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) + (float("0" + s[19:s.find("+") if "+" in s else None].rstrip("Z")) if s[19:20] == "." else 0)
 
 # ---------- conservative validation of a chat spike (pure decide() is unit-tested) ----------
@@ -366,7 +373,8 @@ def cut_highlight(h, mon, out, check=False):
     if mon.get("media_mode") == "recording_url":
         if h.get("offset_s") is None: raise NoMedia("Неизвестно время начала эфира — нельзя найти момент в записи")
         dur = iso_ts(h["end_at"]) - iso_ts(h["start_at"]) + PRE + POST
-        return render(["-i", mon["record_url"]], max(0, float(h["offset_s"]) - PRE), dur, out)
+        h["_cut"] = (["-i", mon["record_url"]], max(0, float(h["offset_s"]) - PRE), dur)
+        return render(*h["_cut"], out)
     pad = (2, 3) if h.get("trigger") == "speech" else (PRE, POST)  # speech span already runs setup→reaction
     paths, seek, dur = plan_cut(all_segments(h["monitor_id"]), iso_ts(h["start_at"]), iso_ts(h["end_at"]), *pad)
     lst = out + ".txt"
@@ -376,6 +384,7 @@ def cut_highlight(h, mon, out, check=False):
     if check:
         keep, note = validate(h, inp, seek, dur)
         if not keep: raise Skipped(note)
+    h["_cut"] = (inp, seek, dur)
     render(inp, seek, dur, out)
     return note
 
@@ -397,6 +406,13 @@ def process(h, mon):
         except Exception as e:
             msg = "upload: network " + _re_tok.sub("token=***", str(e))[:150]
             print("момент", h["id"][:8], msg, flush=True); return api("fail", id=h["id"], claim=h["claim"], error=msg, retryable=True)
+        if h.get("master_upload_url") and h.get("_cut"):
+            # Best effort: packaging falls back to the vertical clip when the original is missing.
+            try:
+                mout = os.path.join(t, "master.mp4"); render_master(*h["_cut"], mout)
+                with open(mout, "rb") as f: mdata = f.read()
+                urllib.request.urlopen(urllib.request.Request(h["master_upload_url"], data=mdata, method="PUT", headers={"Content-Type": "video/mp4", "x-upsert": "true", "User-Agent": UA}), timeout=300).read()
+            except Exception as e: print("момент", h["id"][:8], "оригинал 16:9 не загружен:", _re_tok.sub("token=***", str(e))[:150], flush=True)
         r = api("complete", id=h["id"], claim=h["claim"], note=note)
         if r.get("ok"): done.add(h["id"])
         print("клип", h["id"][:8], f"{len(data) / 1048576:.1f} МБ", "готов" if r.get("ok") else r, flush=True)

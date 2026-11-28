@@ -4,7 +4,7 @@ import { supabase } from "@/integrations/supabase/client";
 import type { Job } from "@/hooks/use-jobs";
 import { READY } from "@/lib/job-meta";
 
-export type ClipSource = "live" | "folder" | "render";
+export type ClipSource = "live" | "folder" | "render" | "pack";
 export type Clip = {
   job: Job;
   source: ClipSource;
@@ -48,12 +48,14 @@ export function useClips() {
   const monitors = (useMonitors().data ?? []) as Monitor[];
   const clips = useMemo<Clip[]>(() => {
     const byJob = new Map(hl.map((h) => [h.job_id as string, h]));
+    const byHl = new Map(hl.map((h) => [h.id as string, h]));
     const byMon = new Map(monitors.map((m) => [m.id, m]));
     return (jobs.data ?? []).map((j) => {
-      const h = byJob.get(j.id);
+      const plan = (j.plan ?? {}) as unknown as { packaged_from?: string; live?: { highlight_id?: string } | null };
+      const h = byJob.get(j.id) ?? (plan.packaged_from && plan.live?.highlight_id ? byHl.get(plan.live.highlight_id) : undefined);
       const m = h ? byMon.get(h.monitor_id) : undefined;
       const folder = j.route === "live" && !h && (j.prompt ?? "").startsWith(LOCAL_PREFIX);
-      const source: ClipSource = j.route === "live" ? (folder ? "folder" : "live") : "render";
+      const source: ClipSource = plan.packaged_from ? "pack" : j.route === "live" ? (folder ? "folder" : "live") : "render";
       const channel = m ? (m.channel_title || m.input) : folder ? (j.prompt.slice(LOCAL_PREFIX.length).split(" · ")[0] ?? null) : null;
       const planTitle = (j.plan as unknown as { title?: string } | null)?.title;
       const title = planTitle || (source === "render" ? j.prompt : `${channel ?? "Эфир"} · ${new Date(h?.peak_at ?? j.created_at).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`);
@@ -66,3 +68,5 @@ export function useClips() {
   }, [jobs.data, hl, monitors]);
   return { clips, loading: jobs.isLoading };
 }
+
+export type PackInfo = { src_job: string; state: string; out_job?: string | undefined; note?: string | undefined; error?: string | undefined };

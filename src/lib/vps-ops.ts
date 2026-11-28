@@ -32,6 +32,12 @@ export const VPS_OPS = {
   // Explicit user click only; Buffer saves it as a draft (saveToDraft), never publishes.
   "buffer.create_draft": z.object({ channel_id: z.string().regex(/^[a-f0-9]{24}$/), text: z.string().min(1).max(2200), video_url: z.string().max(1000).regex(/^https:\/\/[^\s]+$/, "Нужна HTTPS ссылка на видео") }).strict(),
   "buffer.ready_post": z.object({ job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/), authorized_channel_id: z.string(), text: z.string().min(1).max(2200), video_url: z.string().url().startsWith("https://"), mode: z.enum(["draft", "schedule", "publish"]), due_at: z.string().datetime().optional() }).strict().refine((a) => a.channel_id === a.authorized_channel_id && (a.mode === "schedule" ? !!a.due_at && Date.parse(a.due_at) > Date.now() : !a.due_at), "Нужно подтверждение аккаунта и корректное время"),
+  // Packaging render (server-built args only): signed storage URLs, normalized layout boxes, ASS captions.
+  "pack.render": z.object({
+    src_url: z.string().max(3000).regex(/^https:\/\/\S+$/), upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/),
+    src_kind: z.enum(["vertical", "master"]), cam: z.array(z.number().min(0).max(1)).length(4).nullable(),
+    game: z.array(z.number().min(0).max(1)).length(4), game_fx: z.number().min(0).max(1), ass: z.string().max(400_000),
+  }).strict(),
 } as const;
 export type VpsOp = keyof typeof VPS_OPS;
 export const VPS_OP_NAMES = Object.keys(VPS_OPS) as VpsOp[];
@@ -62,4 +68,10 @@ export function failedServices(services: Record<string, ServiceInfo> | null | un
 export function agentSupportsBuffer(version?: string | null): boolean {
   const m = /^(\d+)\.(\d+)/.exec(version ?? "");
   return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 2));
+}
+
+/** Clip packaging renders on the VPS from agent 1.5. */
+export function agentSupportsPack(version?: string | null): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 5));
 }
