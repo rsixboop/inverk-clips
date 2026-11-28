@@ -9,7 +9,8 @@
 - Real GTA footage must come from a permitted source. Search results are research provenance, not a downloadable-media licence. Generated stills are opt-in illustrations, never authentic game footage.
 - Clip selection uses timestamped speech plus available first/last frame analysis, not full scene tracking; crop is centered. Caption language selects transcription language, not translation of original speech.
 - Current verified schemas do not offer explicit FPS or audio-normalization controls in this processing chain. H.264, 1080×1920, AAC and positive duration are checked before success, but 30 FPS and loudness normalization are not guaranteed. Replacing source audio during compose requires a live test; no live provider output has been verified yet.
-- Private preview advances only while open; existing two-minute scheduler reaches the published app only. Publishing/visibility and TikTok posting are unchanged.
+- Private preview advances only while open; the managed scheduler reaches the published app only.
+- TikTok publishing goes through Buffer via the paired VPS agent (`public/vps/inverk_agent.py`); see AGENTS.md → Buffer for rate-limit rules.
 - Regression fixtures are not live end-to-end evidence. Real playback, burned subtitles, audio mix and download checks require provider keys and a usable signed-in session.
 - Official schemas: https://docs.fal.ai/model-apis/model-endpoints/queue ; https://fal.ai/models/fal-ai/whisper/api ; https://fal.ai/models/fal-ai/ffmpeg-api/compose/api ; https://fal.ai/models/fal-ai/workflow-utilities/trim-video/api ; https://fal.ai/models/fal-ai/workflow-utilities/scale-video/api ; https://fal.ai/models/fal-ai/workflow-utilities/auto-subtitle/api ; https://www.atlascloud.ai/docs/openapi-index.md ; https://www.atlascloud.ai/docs/predictions.md .
 
