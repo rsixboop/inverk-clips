@@ -28,7 +28,7 @@ export const tickJobs = createServerFn({ method: "POST" }).middleware([requireSu
 });
 
 export const providerStatus = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth]).handler(async () => ({
-  fal: falConfigured(), atlas: atlasConfigured(), tavily: tavilyConfigured(), ai: !!process.env["LOVABLE_API_KEY"], tiktok: false, webhookSigning: !!process.env["WEBHOOK_SIGNING_SECRET"],
+  fal: falConfigured(), atlas: atlasConfigured(), tavily: tavilyConfigured(), ai: falConfigured(), tiktok: false, webhookSigning: !!process.env["WEBHOOK_SIGNING_SECRET"],
 }));
 
 const createSchema = z.object({

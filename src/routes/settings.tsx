@@ -5,6 +5,7 @@ import { AppShell } from "@/components/studio/AppShell";
 import { providerStatus } from "@/lib/jobs.functions";
 import { PageHeader, Panel, Pill } from "@/components/layout/Page";
 import { RecorderSetup } from "@/components/studio/LivePanel";
+import { AiPanel } from "@/components/settings/AiPanel";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({ meta: [
@@ -16,7 +17,7 @@ export const Route = createFileRoute("/settings")({
 });
 
 const PROVIDERS = [
-  { id: "ai", secret: "встроено", name: "Lovable AI", what: "План и выбор материалов по найденным источникам.", url: "" },
+  { id: "ai", secret: "FAL_KEY", name: "ИИ-анализ (fal.ai)", what: "Кадры эфиров, события, оценка диалогов, описания клипов и сценарии — модели OpenRouter на балансе fal.ai.", url: "" },
   { id: "tavily", secret: "TAVILY_API_KEY", name: "Tavily", what: "Факты и ссылки. Веб-поиск не даёт права скачивать или использовать видео.", url: "https://app.tavily.com" },
   { id: "fal", secret: "FAL_KEY", name: "fal.ai", what: "Транскрипт, таймкоды, нарезка, сборка, 9:16 и субтитры. Оплата по использованию.", url: "https://fal.ai/dashboard/keys" },
   { id: "atlas", secret: "ATLAS_CLOUD_API_KEY", name: "Atlas Cloud", what: "Озвучка; иллюстрации только по явному запросу. Используется баланс аккаунта, без новой подписки.", url: "https://www.atlascloud.ai/console" },
@@ -50,6 +51,8 @@ function Settings() {
           <Pill tone="info">Buffer</Pill>
         </div>
       </Panel>
+
+      <AiPanel />
 
       <Panel title="Что нужно для каждого типа ролика" bodyClassName="p-0">
         {MODES.map((m) => (

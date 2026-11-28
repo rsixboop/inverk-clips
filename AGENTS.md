@@ -41,6 +41,10 @@ use the editor.
 - All external URLs pass `src/lib/url-guard.ts` (https, public DNS, HEAD-only, size cap); provider outputs are downloaded via `src/lib/output-fetch.ts` (host allowlist, per-hop checks, streamed cap) and verified by `src/lib/mp4-inspect.ts`; YouTube/Twitch and channels remain reference-only until a documented permitted ingestion method is verified; users supply owned/licensed files instead.
 - Provider errors are classified in `src/lib/providers/http.ts` (validation/no_media/auth/credits/rate/network) with sanitized details stored in plan.provider_errors; a fal `no_media_generated` result marks the task failed and uses the asset's single retry under a new key with a compact prompt, so the user sees the real cause instead of a balance hint.
 
+## AI provider (owner decision, overrides the Lovable gateway rule above)
+- Lovable AI credits ran out (2026-11-28); all model calls (scene, event, dialogue judge, clip description, pipeline planning, news script, caption translation) go through `src/lib/providers/llm.server.ts` → fal.ai OpenRouter router (OpenAI-compatible chat completions, `FAL_KEY`). Call sites keep the old request shape and only call `aiRespond(req, { task })`.
+- Vision/text models and a daily USD cap live in `provider_configs` (provider `ai`, owner row); every call checks the cap first and records cost (response `usage.cost`, else OpenRouter list price). Benchmarks use rows `ai_bench:<clip>|<model>|<task>` with a hard cumulative cap (`BENCH_CAP_USD`) and a status compare-and-set claim, never the daily cap.
+
 ## GTA VI news editorial quality bar
 - Apply to **every new GTA VI news short**, not only the existing 212 GB example. A successful encode is not a creative-quality pass.
 - Build from a source-verified factual angle. Write punchy narration first, generate/measure audio per phrase, and time visuals from the measured speech; never guess line boundaries or stretch a clip to make the length fit.

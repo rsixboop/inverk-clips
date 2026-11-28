@@ -1,0 +1,101 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+
+async function admin() { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
+
+/** Benchmark: saved clip_analysis frames (+ ASR) × candidate models × {describe, verdict}. Hard total cap across all runs. */
+export const BENCH_CAP_USD = 5;
+const BENCH_PREFIX = "ai_bench:";
+const BENCH_TASKS = ["describe", "verdict"] as const;
+const RESERVE_USD = 0.05; // worst-case single call reserved before submitting, so parallel calls cannot overshoot the cap
+
+const VERDICT_INSTRUCTIONS = `You see frames (oldest first, with clip seconds) from a vertical clip of a live game stream, plus timestamped mixed ASR (streamer + game audio, speaker unknown).
+Judge game events from visible pixels: HUD, kill feed, hero portraits, health bars, death/respawn timers, announcer banners. Never infer an event from speech alone.
+Return strict JSON:
+{"game": string|null,
+ "pov": "streamer_player" | "spectator_or_caster" | "non_game" | "unknown",
+ "events": [{"t": seconds, "type": "kill"|"death"|"assist"|"teamfight"|"objective"|"other", "by": "streamer"|"ally"|"enemy"|"unknown", "victim": "streamer"|"ally"|"enemy"|"unknown", "evidence": "short visible evidence"}],
+ "clip_worthy": 0..1,
+ "summary_ru": "one sentence in Russian"}
+"streamer" = the hero the streamer controls (camera-locked POV hero in a player view). In a spectator/caster view nobody is "streamer". Use "unknown" when the kill feed or portraits are not legible.`;
+
+export const aiStatus = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
+  const { getAiSettings, MODEL_CHOICES, MODEL_PRICES } = await import("@/lib/providers/llm.server");
+  const { falConfigured } = await import("@/lib/providers/fal");
+  const { s } = await getAiSettings(context.userId);
+  const db = await admin();
+  const { data: rows } = await db.from("provider_configs").select("provider,settings,updated_at").eq("user_id", context.userId).like("provider", `${BENCH_PREFIX}%`).limit(500);
+  const items = (rows ?? []).map((r) => ({ id: r.provider.slice(BENCH_PREFIX.length), ...(r.settings as Record<string, unknown>), updated_at: r.updated_at }));
+  const benchSpent = items.reduce((t, i) => t + Number((i as { cost_usd?: number }).cost_usd ?? 0), 0);
+  return { configured: falConfigured(), settings: s, models: MODEL_CHOICES, prices: MODEL_PRICES, bench: { cap_usd: BENCH_CAP_USD, spent_usd: benchSpent, items } };
+});
+
+export const aiSaveSettings = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ vision_model: z.string().max(80), text_model: z.string().max(80), daily_cap_usd: z.number().min(0.1).max(50) }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { getAiSettings, saveAiSettings, MODEL_CHOICES } = await import("@/lib/providers/llm.server");
+    if (!MODEL_CHOICES.includes(data.vision_model) || !MODEL_CHOICES.includes(data.text_model)) throw new Error("Неизвестная модель");
+    const { s } = await getAiSettings(context.userId);
+    await saveAiSettings(context.userId, { ...s, ...data });
+    return { ok: true };
+  });
+
+/** Creates pending benchmark items (no paid calls). Existing finished items are kept; only missing combinations are added. */
+export const benchPlan = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ models: z.array(z.string().max(80)).min(1).max(4), clips: z.number().int().min(1).max(12) }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { MODEL_CHOICES } = await import("@/lib/providers/llm.server");
+    if (data.models.some((m) => !MODEL_CHOICES.includes(m))) throw new Error("Неизвестная модель");
+    const db = await admin();
+    const { data: clips } = await db.from("clip_analysis").select("id").eq("user_id", context.userId).not("frames", "is", null).order("created_at", { ascending: false }).limit(data.clips);
+    const rows = (clips ?? []).flatMap((c) => data.models.flatMap((m) => BENCH_TASKS.map((t) => ({
+      user_id: context.userId, provider: `${BENCH_PREFIX}${c.id}|${m}|${t}`, settings: { clip_id: c.id, model: m, task: t, status: "pending" } as never,
+    }))));
+    if (rows.length) await db.from("provider_configs").upsert(rows, { onConflict: "user_id,provider", ignoreDuplicates: true });
+    return { planned: rows.length, clips: clips?.length ?? 0 };
+  });
+
+/** Runs ONE pending item (one paid call), enforcing the cumulative benchmark cap before submitting. */
+export const benchRun = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ id: z.string().max(200) }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const db = await admin(); const key = `${BENCH_PREFIX}${data.id}`;
+    const { data: row } = await db.from("provider_configs").select("settings").eq("user_id", context.userId).eq("provider", key).maybeSingle();
+    const it = row?.settings as { clip_id: string; model: string; task: string; status: string } | undefined;
+    if (!it) throw new Error("Нет такого пункта теста");
+    if (it.status !== "pending") return { skipped: true, status: it.status };
+    const { data: all } = await db.from("provider_configs").select("settings").eq("user_id", context.userId).like("provider", `${BENCH_PREFIX}%`).limit(1000);
+    const spent = (all ?? []).reduce((t, r) => t + Number((r.settings as { cost_usd?: number }).cost_usd ?? 0), 0);
+    const running = (all ?? []).filter((r) => (r.settings as { status?: string }).status === "running").length;
+    if (spent + (running + 1) * RESERVE_USD > BENCH_CAP_USD) return { stopped: true, reason: `Лимит теста $${BENCH_CAP_USD} достигнут`, spent };
+    // Claim: compare-and-set on status so two tabs cannot run (and pay for) the same item twice.
+    const { data: claimed } = await db.from("provider_configs").update({ settings: { ...it, status: "running" } as never, updated_at: new Date().toISOString() })
+      .eq("user_id", context.userId).eq("provider", key).eq("settings->>status", "pending").select("id").maybeSingle();
+    if (!claimed) return { skipped: true, status: "taken" };
+    const { data: clip } = await db.from("clip_analysis").select("frames,words").eq("id", it.clip_id).eq("user_id", context.userId).maybeSingle();
+    const frames = ((clip?.frames ?? []) as { second: number; jpeg: string }[]).filter((f) => typeof f?.jpeg === "string").slice(0, 12);
+    const speech = Array.isArray(clip?.words) ? (clip!.words as { start?: number; word?: string }[]).map((w) => `${w.start}s ${w.word}`).join(" ").slice(0, 16000) : "unavailable";
+    let result: Record<string, unknown>;
+    try {
+      if (it.task === "describe") {
+        const { describeFrames } = await import("@/server/clip-description.server");
+        const r = await describeFrames({ frames, speech }, { model: it.model, budget: "none" });
+        result = { output: r.description, cost_usd: r.cost_usd, ms: r.ms };
+      } else {
+        const { aiRespond } = await import("@/lib/providers/llm.server");
+        const r = await aiRespond({ instructions: VERDICT_INSTRUCTIONS, input: [{ role: "user", content: [
+          { type: "input_text", text: `Mixed ASR (speaker unknown): ${speech}` },
+          ...frames.flatMap((f) => [{ type: "input_text" as const, text: `${f.second.toFixed(1)} s` }, { type: "input_image" as const, image_url: f.jpeg, detail: "high" }]),
+        ] }] }, { task: "benchmark", model: it.model, json: true, budget: "none", maxTokens: 1500 });
+        let parsed: unknown = null; try { parsed = JSON.parse(r.output_text); } catch { /* kept as raw text */ }
+        result = { output: parsed ?? r.output_text, json_ok: parsed !== null, cost_usd: r.cost_usd, ms: r.ms, tokens: [r.input_tokens, r.output_tokens] };
+      }
+      result["status"] = "done";
+    } catch (e) {
+      // A failed call may still have been billed; record a conservative reservation so the cap stays safe.
+      result = { status: "error", error: (e as Error).message.slice(0, 300), cost_usd: RESERVE_USD / 5 };
+    }
+    await db.from("provider_configs").update({ settings: { ...it, ...result } as never, updated_at: new Date().toISOString() }).eq("user_id", context.userId).eq("provider", key);
+    return { ok: true, status: result["status"] };
+  });

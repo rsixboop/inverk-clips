@@ -91,9 +91,9 @@ export async function handleFolder(db: Db, uid: string, body: any): Promise<Resp
 async function translate(cues: Cue[], lang: "ru" | "en"): Promise<string> {
   const target = lang === "ru" ? "English" : "Russian";
   try {
-    const { generateResponse } = await import("@lovable.dev/ai-gateway");
-    const r: any = await generateResponse({ model: "openai/gpt-6.1-sol", instructions: `Translate each caption line to ${target}. Keep slang short and natural, no additions. JSON {"lines":[string]} same count and order.`,
-      input: [{ role: "user", content: JSON.stringify(cues.map((q) => q.text)) }], text: { format: { type: "json_object" } } } as any);
+    const { aiRespond } = await import("@/lib/providers/llm.server");
+    const r: any = await aiRespond({ model: "openai/gpt-6.1-sol", instructions: `Translate each caption line to ${target}. Keep slang short and natural, no additions. JSON {"lines":[string]} same count and order.`,
+      input: [{ role: "user", content: JSON.stringify(cues.map((q) => q.text)) }], text: { format: { type: "json_object" } } } as any, { task: "translate", json: true });
     let out: string | undefined = r?.output_text; if (!out) for (const o of r?.output ?? []) for (const x of o?.content ?? []) if (x?.type === "output_text") out = x.text;
     const lines: unknown = JSON.parse(out ?? "{}").lines;
     if (!Array.isArray(lines) || lines.length !== cues.length) return `${lang.toUpperCase()} субтитры; перевод не получен`;

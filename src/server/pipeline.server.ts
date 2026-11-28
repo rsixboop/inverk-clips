@@ -5,7 +5,6 @@
 // Paid submissions persist a "submitting" barrier first; a crash/timeout with unknown outcome is
 // never auto-resubmitted (manual retry with explicit confirmation only).
 import type { Database } from "@/integrations/supabase/types";
-import { generateResponse } from "@lovable.dev/ai-gateway";
 import { FAL, falCapabilities, falConfigured, falSubmit, falPoll, providerMedia, scaleInput, captionInput, validMoments, type Capability } from "@/lib/providers/fal";
 import { atlasConfigured, atlasSubmit, atlasPoll, ATLAS_TTS, ATLAS_IMAGE, ttsInput, imageInput } from "@/lib/providers/atlas";
 import { ProviderError } from "@/lib/providers/http";
@@ -385,7 +384,9 @@ Return {title, script, caption (<=150 chars), hashtags[3-6], claims:[{claim, ref
 }
 
 async function ai(instructions: string, user: string, images: string[] = []): Promise<any> {
-  const r: any = await generateResponse({ model: "openai/gpt-6-astra", instructions, input: [{ role: "user", content: images.length ? [{ type: "input_text", text: user + "\nReturn JSON." }, ...images.map((url) => ({ type: "input_image", image_url: url }))] : user + "\nReturn JSON." }], text: { format: { type: "json_object" } } } as any);
+  const { aiRespond } = await import("@/lib/providers/llm.server");
+  // Images (if any) are footage previews → vision model; plain planning → text model.
+  const r: any = await aiRespond({ instructions, input: [{ role: "user", content: images.length ? [{ type: "input_text", text: user + "\nReturn JSON." }, ...images.map((url) => ({ type: "input_image", image_url: url }))] : user + "\nReturn JSON." }], text: { format: { type: "json_object" } } } as any, { task: images.length ? "describe" : "plan", json: true, maxTokens: 6000 });
   let txt: string | undefined = r?.output_text;
   if (!txt) for (const o of r?.output ?? []) for (const x of o?.content ?? []) if (x?.type === "output_text") txt = x.text;
   if (!txt) throw new Error("Пустой ответ ИИ");
