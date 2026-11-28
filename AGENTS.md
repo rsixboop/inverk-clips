@@ -52,3 +52,7 @@ use the editor.
 - Before showing a generated video as finished, inspect representative frames, check narration-to-visual alignment for the intro, middle and CTA, listen or explicitly disclose if audio listening was unavailable, run ffprobe and full decode, and compare against prior version. If a cut misses the meaning, repair that cut before publishing.
 - The script `scripts/news-render/render-storage212.py` demonstrates narration-timed visual reveals and original music for the 212 GB topic. Its story content is **topic-specific**: do not reuse its lines/images for unrelated news.
 - Live highlights: see `src/server/AGENTS.md`.
+
+## Buffer (TikTok bridge)
+- Buffer API is rate limited per plan (15 min / 24 h / rolling 30 days). The VPS agent (`public/vps/inverk_agent.py`, 1.3+) refreshes once per `BUFFER_REFRESH_S` (2 h) with ONE aliased GraphQL request per organization (channels + sent/draft/scheduled), caches org IDs and field discovery for 24 h, and on any 429 persists a backoff (`buffer.json`, reset from Retry-After/RateLimit-Reset, else exponential) that blocks every Buffer call, including manual refresh and posting. Never add per-status or per-channel polling loops.
+- Follower counts are shown only when Buffer's schema exposes a numeric follower field on `Channel` (discovered by daily introspection, never guessed into the main query); otherwise `followers_note` explains the gap.

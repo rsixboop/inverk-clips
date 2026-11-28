@@ -34,19 +34,52 @@ class TikTok(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ambiguous"): A.op_buffer_draft({}, self.args, "timeout", A.load_state())
             gql.assert_not_called()
     def test_real_metrics_only_and_statuses_mirrored(self):
-        mirror = {}
+        mirror, queries = {}, []
         def gql(c, q, v=None, timeout=30):
+            queries.append(q)
             if q == A.Q_ORGS: return {"account": {"organizations": [{"id": "o1"}]}}
-            if q == A.Q_CHANNELS: return {"channels": [{"id": CHANNEL, "service": "tiktok", "name": "test"}]}
-            status = next(s for s in ("sent", "draft", "scheduled") if "status: [%s]" % s in q)
-            return {"posts": {"edges": [{"node": {"id": status, "status": status, "channelId": CHANNEL, "metrics": [{"type": "views", "name": "Views", "value": 123, "unit": "count"}], "unexpected_secret": "never mirror"}}], "pageInfo": {"hasNextPage": False}}}
+            if q == A.Q_CHANNEL_FIELDS: return {"__type": {"fields": [{"name": "id", "type": {"kind": "SCALAR", "name": "ChannelId"}}]}}
+            post = lambda s: {"edges": [{"node": {"id": s, "status": s, "channelId": CHANNEL, "metrics": [{"type": "views", "name": "Views", "value": 123, "unit": "count"}], "unexpected_secret": "never mirror"}}], "pageInfo": {"hasNextPage": False}}
+            return {"channels": [{"id": CHANNEL, "service": "tiktok", "name": "test"}], **{s: post(s) for s in A.POST_STATUSES}}
         def call(c, b, tok): mirror[b["kind"]] = b["rows"]
         with patch.object(A, "gql", side_effect=gql), patch.object(A, "call", side_effect=call), patch.object(A, "buffer_key", return_value="test"):
             r = A.mirror_buffer({}, "test")
+            self.assertEqual(len(queries), 3)  # orgs + field discovery + ONE combined org query
+            A.mirror_buffer({}, "test")
+            self.assertEqual(len(queries), 4)  # cached orgs/fields: a later refresh costs exactly one request
         self.assertEqual(r["posts"], 3)
         self.assertIsNone(mirror["buffer:channels"][0]["data"]["followers"])
+        self.assertIn("не отдаёт", mirror["buffer:channels"][0]["data"]["followers_note"])
         self.assertEqual(mirror["buffer:posts"][0]["data"]["metrics"][0]["value"], 123)
         self.assertNotIn("never mirror", str(mirror))
+    def test_follower_field_used_only_when_buffer_exposes_it(self):
+        fields = [{"name": "followerCount", "type": {"kind": "NON_NULL", "name": None, "ofType": {"kind": "SCALAR", "name": "Int"}}}]
+        self.assertEqual(A.follower_field(fields), "followerCount")
+        self.assertIsNone(A.follower_field([{"name": "followers", "type": {"kind": "OBJECT", "name": "Audience"}}]))
+        self.assertIn(" followerCount ", A.org_query(True, "followerCount"))
+        self.assertNotIn("follower", A.org_query(True, None))
+    def test_429_backoff_persists_and_blocks_all_calls(self):
+        import urllib.error, io
+        headers = {"RateLimit-Reset": "2099-01-01T00:00:00Z"}
+        err = urllib.error.HTTPError(A.BUFFER_URL, 429, "rate", headers, io.BytesIO(b'{"errors":[{"extensions":{"window":"30d"}}]}'))
+        with patch.object(A.urllib.request, "urlopen", side_effect=err), patch.object(A, "buffer_key", return_value="k"):
+            with self.assertRaises(A.BufferRateLimited): A.gql({}, "query { x }")
+        with patch.object(A.urllib.request, "urlopen") as op:
+            with self.assertRaises(A.BufferRateLimited): A.gql({}, "query { x }")
+            op.assert_not_called()  # persisted: a restart does not hammer Buffer again
+        self.assertLessEqual(A.backoff_until() - A.time.time(), 31 * 86400 + 1)
+        self.assertEqual(A.load_buf()["window"], "30d")
+        with patch.object(A, "call") as call, patch.object(A, "buffer_key", return_value="k"):
+            with self.assertRaises(A.BufferRateLimited): A.mirror_buffer({}, "t")
+        self.assertTrue(call.call_args.args[1]["rows"][0]["data"]["retry_at"])
+        st = {"done": {}}
+        r = A.run_op({}, "t", {"id": "p", "op": "buffer.create_draft", "args": self.args}, st)
+        self.assertEqual(r["status"], "failed"); self.assertIn("rejected", r["error"]); self.assertNotIn("p", A.load_state().get("submitting", {}))
+    def test_backoff_without_headers_is_exponential(self):
+        now = A.time.time()
+        b1 = A.note_429({}, b""); b2 = A.note_429({}, b"")
+        self.assertAlmostEqual(b1["backoff_until"] - now, A.BUFFER_BACKOFF_MIN_S, delta=5)
+        self.assertAlmostEqual(b2["backoff_until"] - now, A.BUFFER_BACKOFF_MIN_S * 4, delta=5)
     def test_refresh_429_is_failure_not_fake_success(self):
         import urllib.error
         with patch.object(A, "gql", side_effect=urllib.error.HTTPError(A.BUFFER_URL, 429, "rate limit", {}, None)), patch.object(A, "call"), patch.object(A, "buffer_key", return_value="test"):

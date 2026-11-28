@@ -4,12 +4,14 @@
 - Pairs once with a one-time code from the app; token kept in /etc/inverk-agent/token (0600), never sent anywhere but the app.
 - Heartbeat every 30 s with the last server timestamp it received and systemd service states.
 - Mirrors allowlisted non-secret fields of the reddit-studio SQLite (stories+archive_text, settings id=1) and Buffer channels/drafts/queue (key read from local buffer.key, never uploaded).
+- Buffer is rate limited per plan (15 min / 24 h / rolling 30 days): automatic refresh is one request every BUFFER_REFRESH_S, and any 429 pauses
+  every Buffer call until the reset time Buffer reports (or an exponential fallback), persisted in buffer.json so restarts do not hammer it.
 - Executes only allowlisted operations; each command id runs at most once. TikTok posting requires explicit account authorization.
 Stdlib only.
 """
 import json, os, re, sqlite3, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.2"
+VERSION = "1.3"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -143,55 +145,155 @@ def op_restart(c, a):
 
 # ---------- Buffer (GraphQL only, https://api.buffer.com) ----------
 BUFFER_URL = "https://api.buffer.com"
+BUFFER_REFRESH_S = int(os.environ.get("INVERK_BUFFER_REFRESH_S", "7200"))  # automatic refresh: 12 requests/day
+BUFFER_BACKOFF_MIN_S, BUFFER_BACKOFF_MAX_S = 900, 86400
+WINDOW_S = {"15m": 900, "24h": 86400, "1d": 86400, "30d": 86400}  # 30-day window: re-probe daily, never sooner
 def buffer_key(c):
     with open(c["buffer_key"]) as f: return f.read().strip()
 
+class BufferRateLimited(RuntimeError): pass
+
+def load_buf():
+    try:
+        with open(os.path.join(STATE_DIR, "buffer.json")) as f: return json.load(f)
+    except Exception: return {}
+def save_buf(b):
+    os.makedirs(STATE_DIR, exist_ok=True); p = os.path.join(STATE_DIR, "buffer.json.tmp")
+    with open(p, "w") as f: json.dump(b, f)
+    os.replace(p, os.path.join(STATE_DIR, "buffer.json"))
+
+def iso(t): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+def parse_reset(v):
+    """RateLimit-Reset may be an ISO timestamp, epoch seconds or seconds-from-now; Retry-After is seconds."""
+    if not v: return None
+    v = str(v).strip()
+    try:
+        n = float(v); return n if n > 1e9 else time.time() + n
+    except ValueError: pass
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+    except ValueError: return None
+
+def rate_headers(h):
+    return {k: h.get("RateLimit-" + k.capitalize()) for k in ("limit", "remaining", "reset")} if h else {}
+
+def backoff_until():
+    """Epoch seconds until which no Buffer request may be made (0 when free)."""
+    u = load_buf().get("backoff_until", 0)
+    return u if u > time.time() else 0
+
+def note_429(headers, body):
+    b = load_buf(); now = time.time()
+    window = None
+    try: window = (json.loads(body).get("errors") or [{}])[0].get("extensions", {}).get("window")
+    except Exception: pass
+    until = parse_reset(headers.get("Retry-After") if headers else None) or parse_reset(headers.get("RateLimit-Reset") if headers else None)
+    if not until or until <= now:
+        streak = int(b.get("streak", 0))
+        until = now + max(WINDOW_S.get(window, 0), min(BUFFER_BACKOFF_MAX_S, BUFFER_BACKOFF_MIN_S * 4 ** streak))
+    until = min(until, now + 31 * 86400)
+    b.update({"backoff_until": until, "window": window, "streak": int(b.get("streak", 0)) + 1, "last_429": iso(now), "rate": rate_headers(headers)})
+    save_buf(b); return b
+
 def gql(c, query, variables=None, timeout=30):
+    u = backoff_until()
+    if u: raise BufferRateLimited(f"Buffer API: HTTP 429 (limit), next attempt after {iso(u)}")
     req = urllib.request.Request(BUFFER_URL, data=json.dumps({"query": query, "variables": variables or {}}).encode(),
         headers={"content-type": "application/json", "authorization": "Bearer " + buffer_key(c), "user-agent": "inverk-agent/" + VERSION}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r: out = json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            out = json.loads(r.read()); rate = rate_headers(r.headers)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try: body = e.read()[:2000]
+            except Exception: body = b""
+            b = note_429(e.headers, body)
+            raise BufferRateLimited(f"Buffer API: HTTP 429 (limit {b.get('window') or '?'}), next attempt after {iso(b['backoff_until'])}") from None
+        raise
+    b = load_buf()
+    if b.get("streak") or b.get("backoff_until") or any(rate.values()):
+        b.update({"backoff_until": 0, "streak": 0, "rate": rate}); save_buf(b)
     if out.get("errors"): raise RuntimeError("Buffer GraphQL: " + "; ".join(str(e.get("message", ""))[:120] for e in out["errors"]))
     return out["data"]
 
 Q_ORGS = "query { account { organizations { id } } }"
 Q_CHANNELS = "query Ch($id: OrganizationId!) { channels(input: {organizationId: $id}) { id name service isDisconnected isLocked isQueuePaused } }"
+# Introspection only to discover whether Buffer exposes an audience/follower number on Channel; never guessed into the main query.
+Q_CHANNEL_FIELDS = "query { __type(name: \"Channel\") { fields { name type { kind name ofType { kind name } } } } }"
+FOLLOWER_FIELD = re.compile(r"^(followers?(Count)?|followerCount|audience(Size|Count)?|fanCount|subscribers?(Count)?)$", re.I)
+def follower_field(fields):
+    for f in fields or []:
+        t = f.get("type") or {}; t = t.get("ofType") or t if t.get("kind") == "NON_NULL" else t
+        if FOLLOWER_FIELD.match(f.get("name", "")) and t.get("kind") == "SCALAR" and t.get("name") in ("Int", "Float"): return f["name"]
+    return None
 Q_CHANNEL = "query Ch($id: ChannelId!) { channel(input: {id: $id}) { id service isDisconnected isLocked } }"
-def posts_query(status, metrics=True):
+POST_STATUSES = ("sent", "draft", "scheduled")
+def posts_field(status, metrics=True):
     extra = "metrics { type name value unit } metricsUpdatedAt" if metrics else ""
-    return """query Posts($id: OrganizationId!) { posts(first: 50, input: {organizationId: $id,
+    return """%s: posts(first: 50, input: {organizationId: $id,
       sort: [{field: createdAt, direction: desc}], filter: {status: [%s]}}) {
-      edges { node { id text status dueAt sentAt externalLink error { message } channelId assets { mimeType source status } %s } } pageInfo { hasNextPage } } }""" % (status, extra)
+      edges { node { id text status dueAt sentAt externalLink error { message } channelId assets { mimeType source status } %s } } pageInfo { hasNextPage } }""" % (status, status, extra)
+def posts_query(status, metrics=True):
+    return "query Posts($id: OrganizationId!) { %s }" % posts_field(status, metrics)
+def org_query(metrics=True, follower=None):
+    """Channels and all three post lists in ONE request (aliases), so a refresh costs one rate-limit unit per organization."""
+    f = (" " + follower) if follower else ""
+    return "query Org($id: OrganizationId!) { channels(input: {organizationId: $id}) { id name service isDisconnected isLocked isQueuePaused%s } %s }" % (
+        f, " ".join(posts_field(s, metrics) for s in POST_STATUSES))
 M_DRAFT = """mutation Draft($input: CreatePostInput!) { createPost(input: $input) {
   ... on PostActionSuccess { post { id } } ... on MutationError { message } } }"""
 
 def mirror_buffer(c, tok):
-    def fail(msg): call(c, {"action": "mirror", "kind": "buffer:error", "rows": [{"key": "last", "data": {"error": msg[:300]}}], "full": True}, tok)
+    def fail(msg, extra=None): call(c, {"action": "mirror", "kind": "buffer:error", "rows": [{"key": "last", "data": {"error": msg[:300], **(extra or {})}}], "full": True}, tok)
     try: buffer_key(c)
     except Exception as e: return fail(f"buffer.key: {type(e).__name__}")
+    b = load_buf(); now = time.time()
     try:
+        orgs = b.get("orgs") if now - b.get("orgs_at", 0) < 86400 else None
+        if not orgs:
+            orgs = [o["id"] for o in gql(c, Q_ORGS)["account"]["organizations"]]; b = load_buf(); b.update({"orgs": orgs, "orgs_at": now}); save_buf(b)
+        if now - b.get("fields_at", 0) >= 86400:
+            try: ff = follower_field(((gql(c, Q_CHANNEL_FIELDS) or {}).get("__type") or {}).get("fields"))
+            except BufferRateLimited: raise
+            except Exception: ff = None
+            b = load_buf(); b.update({"follower_field": ff, "fields_at": now}); save_buf(b)
+        ff = b.get("follower_field")
+        # Metrics are retried once a day after a scope/permission refusal instead of costing a second request on every refresh.
+        metrics_ok = not b.get("metrics_note") or now - b.get("metrics_at", 0) >= 86400
         chans, posts = [], []
-        metric_note = None
+        metric_note = None if metrics_ok else b.get("metrics_note")
         truncated = False
-        for org in gql(c, Q_ORGS)["account"]["organizations"]:
-            for ch in gql(c, Q_CHANNELS, {"id": org["id"]})["channels"]:
-                chans.append({"key": ch["id"], "data": {"name": ch.get("name"), "service": ch.get("service"), "disconnected": ch.get("isDisconnected"), "locked": ch.get("isLocked"), "paused": ch.get("isQueuePaused"), "followers": None}})
-            for status in ("sent", "draft", "scheduled"):
-                try: result = gql(c, posts_query(status, metric_note is None), {"id": org["id"]})["posts"]
-                except RuntimeError as e:
-                    if not any(w in str(e).lower() for w in ("metric", "insights", "scope", "permission", "authorized")): raise
-                    metric_note = str(e)[:250]
-                    result = gql(c, posts_query(status, False), {"id": org["id"]})["posts"]
+        for org in orgs:
+            try: data = gql(c, org_query(metrics_ok, ff), {"id": org})
+            except BufferRateLimited: raise
+            except RuntimeError as e:
+                if not metrics_ok or not any(w in str(e).lower() for w in ("metric", "insights", "scope", "permission", "authorized")): raise
+                metric_note = str(e)[:250]; metrics_ok = False
+                b = load_buf(); b.update({"metrics_note": metric_note, "metrics_at": now}); save_buf(b)
+                data = gql(c, org_query(False, ff), {"id": org})
+            for ch in data.get("channels") or []:
+                fv = ch.get(ff) if ff else None
+                chans.append({"key": ch["id"], "data": {"name": ch.get("name"), "service": ch.get("service"), "disconnected": ch.get("isDisconnected"), "locked": ch.get("isLocked"), "paused": ch.get("isQueuePaused"),
+                    "followers": fv if isinstance(fv, (int, float)) else None,
+                    "followers_note": None if ff else "Buffer API не отдаёт число подписчиков для каналов"}})
+            for status in POST_STATUSES:
+                result = data.get(status) or {}
                 truncated = truncated or bool(result.get("pageInfo", {}).get("hasNextPage"))
                 for e in result.get("edges") or []:
                     n = e["node"]
                     metrics = [{k: m.get(k) for k in ("type", "name", "value", "unit")} for m in (n.get("metrics") or [])]
                     assets = [{k: v.get(k) for k in ("mimeType", "source", "status")} for v in n.get("assets") or []]
                     posts.append({"key": n["id"], "data": {"channel": n.get("channelId"), "status": n.get("status"), "text": (n.get("text") or "")[:2200], "due_at": n.get("dueAt"), "sent_at": n.get("sentAt"), "external_link": n.get("externalLink"), "error": (n.get("error") or {}).get("message"), "assets": assets, "metrics": metrics, "metrics_updated_at": n.get("metricsUpdatedAt")}})
-        for ch in chans: ch["data"].update({"metrics_note": metric_note, "truncated": truncated})
+        if metrics_ok and b.get("metrics_note"): b = load_buf(); b.pop("metrics_note", None); save_buf(b)
+        rate = load_buf().get("rate") or {}
+        for ch in chans: ch["data"].update({"metrics_note": metric_note, "truncated": truncated, "rate": rate, "refresh_every_s": BUFFER_REFRESH_S})
         call(c, {"action": "mirror", "kind": "buffer:channels", "rows": chans, "full": True}, tok)
         call(c, {"action": "mirror", "kind": "buffer:posts", "rows": posts, "full": True}, tok)
         call(c, {"action": "mirror", "kind": "buffer:error", "rows": [], "full": True}, tok)
-        return {"ok": True, "channels": len(chans), "posts": len(posts), "truncated": truncated, "metrics_note": metric_note}
+        return {"ok": True, "channels": len(chans), "posts": len(posts), "truncated": truncated, "metrics_note": metric_note, "follower_field": ff}
+    except BufferRateLimited as e:
+        bb = load_buf(); fail(str(e), {"retry_at": iso(bb.get("backoff_until", 0)) if bb.get("backoff_until") else None, "window": bb.get("window")}); raise
     except urllib.error.HTTPError as e:
         fail(f"Buffer API: HTTP {e.code}"); raise RuntimeError(f"Buffer API: HTTP {e.code}") from None
     except Exception as e:
@@ -209,6 +311,7 @@ def op_buffer_draft(c, a, cmd_id, st):
     if a.get("mode") == "publish": inp.update({"mode": "shareNow", "saveToDraft": False})
     elif a.get("mode") == "schedule": inp.update({"mode": "customScheduled", "saveToDraft": False, "dueAt": a["due_at"]})
     try: data = gql(c, M_DRAFT, {"input": inp}, timeout=45)
+    except BufferRateLimited as e: sub.pop(cmd_id, None); save_state(st); raise RuntimeError(f"Buffer rejected: {e}") from None  # 429 = not accepted
     except urllib.error.HTTPError as e:
         if 400 <= e.code < 500: sub.pop(cmd_id, None); save_state(st); raise RuntimeError(f"Buffer rejected: HTTP {e.code}") from None
         raise RuntimeError(f"ambiguous: HTTP {e.code}; check Buffer drafts before retrying") from None
@@ -274,7 +377,11 @@ def main_loop():
                 out = run_op(c, tok, cmd, st); call(c, {"action": "result", "id": cmd["id"], **out}, tok)
             m = os.path.getmtime(c["db"]) if os.path.exists(c["db"]) else None
             if time.time() >= next_db or m != mtime: mirror_db(c, tok); mtime = m; next_db = time.time() + 300
-            if time.time() >= next_buf: mirror_buffer(c, tok); next_buf = time.time() + 600
+            if time.time() >= next_buf:
+                next_buf = time.time() + BUFFER_REFRESH_S  # set first: a failing refresh must not retry every 30 s
+                if not backoff_until():
+                    try: mirror_buffer(c, tok)
+                    except Exception as e: log("buffer:", e)
         except RuntimeError as e:
             log("server:", e)
             if str(e).startswith("HTTP 401"): sys.exit("token revoked; pair again")

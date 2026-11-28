@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { RefreshCw } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { tiktokPost, tiktokRefresh } from "@/lib/vps.functions";
+import { agentSupportsBuffer } from "@/lib/vps-ops";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -25,20 +26,29 @@ export function TikTokPanel({ agentId, version, rows }: { agentId: string; versi
     if (error) throw error; return data ?? [];
   } }).data ?? [];
   const selected = channels.find((c) => c.row_key === channel);
+  const agentOk = agentSupportsBuffer(version);
+  const retryAt: string | null = error?.data?.retry_at ?? null;
+  const limited = !!retryAt && Date.parse(retryAt) > Date.now();
+  const rate = channels[0]?.data?.rate as { limit?: string | null; remaining?: string | null } | undefined;
   return <section className="space-y-3 border-t border-border pt-3">
     <div className="flex items-center justify-between gap-2"><h2 className="text-sm font-semibold">TikTok · Buffer</h2>
-      <Button size="sm" variant="secondary" disabled={busy} onClick={async () => {
+      <Button size="sm" variant="secondary" disabled={busy || limited} onClick={async () => {
         setBusy(true); try { await refresh({ data: { agent_id: agentId } }); toast.success("Обновление в очереди VPS"); await qc.invalidateQueries({ queryKey: ["vps-cmds"] }); }
         catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
       }}><RefreshCw className="h-3.5 w-3.5" /> Обновить</Button>
     </div>
-    {version !== "1.2" && <p className="text-xs text-warning">Нужен VPS агент 1.2. Сначала опубликуйте обновление приложения, затем обновите только inverk-agent и дождитесь сигнала версии 1.2.</p>}
+    {!agentOk && <p className="text-xs text-warning">Нужен VPS агент 1.2 или новее. Сначала опубликуйте обновление приложения, затем обновите только inverk-agent и дождитесь сигнала версии 1.2.</p>}
     <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">Обновление VPS агента</summary><pre className="mt-2 whitespace-pre-wrap break-all border border-border p-2">curl -fsSL https://inverk-clips.lovable.app/vps/update.sh | sudo bash</pre></details>
-    {error && <p className="text-xs text-destructive">{error.data.error} · {fmt(error.updated_at)}</p>}
+    {error && (limited
+      ? <p className="text-xs text-warning">Лимит запросов Buffer исчерпан. Агент не обращается к Buffer до {fmt(retryAt)}, данные ниже — последние полученные.</p>
+      : <p className="text-xs text-destructive">{error.data.error} · {fmt(error.updated_at)}</p>)}
+    {agentOk && version !== "1.2" && rate?.remaining != null && <p className="text-xs text-muted-foreground">Запросов Buffer осталось: {rate.remaining}{rate.limit ? ` из ${rate.limit}` : ""} · автообновление раз в 2 ч</p>}
+    {version === "1.2" && <p className="text-xs text-warning">Агент 1.2 обновляет Buffer каждые 10 минут и выбивает лимит. Обновите агент командой ниже.</p>}
     {!channels.length && <p className="text-xs text-muted-foreground">Подключённые TikTok аккаунты пока не получены.</p>}
     {channels.map((c) => <div key={c.row_key} className="border-b border-border py-2 text-xs">
       <p className="font-medium">{c.data.name} · {c.data.disconnected === false ? "подключён" : c.data.disconnected === true ? "отключён" : "статус N/A"}{c.data.locked ? " · заблокирован" : ""}{c.data.paused ? " · очередь на паузе" : ""}</p>
-      <p className="text-muted-foreground">Подписчики: {c.data.followers ?? "N/A"} · данные {fmt(c.updated_at)} · ID {c.row_key}</p>
+      <p className="text-muted-foreground">Подписчики: {typeof c.data.followers === "number" ? c.data.followers.toLocaleString("ru-RU") : <span title={c.data.followers_note ?? "Агент 1.2 не запрашивает подписчиков"}>нет данных</span>} · данные {fmt(c.updated_at)} · ID {c.row_key}</p>
+      {typeof c.data.followers !== "number" && c.data.followers_note && <p className="text-muted-foreground">{c.data.followers_note}</p>}
       {c.data.metrics_note && <p className="text-warning">Метрики N/A: {c.data.metrics_note}</p>}
       {c.data.truncated && <p className="text-muted-foreground">Показаны последние 50 постов каждого статуса на организацию.</p>}
     </div>)}
@@ -71,7 +81,7 @@ export function TikTokPanel({ agentId, version, rows }: { agentId: string; versi
       <Textarea aria-label="Подпись TikTok" placeholder="Подпись" maxLength={2200} rows={2} value={text} onChange={(e) => setText(e.target.value)} />
       <select aria-label="Действие Buffer" className="w-full rounded border border-input bg-background p-2 text-sm" value={mode} onChange={(e) => setMode(e.target.value as typeof mode)}><option value="draft">Черновик</option><option value="schedule">По расписанию</option><option value="publish">Опубликовать сейчас</option></select>
       {mode === "schedule" && <Input aria-label="Время публикации" type="datetime-local" required value={due} onChange={(e) => setDue(e.target.value)} />}
-      <Button type="submit" size="sm" disabled={busy || version !== "1.2" || !selected || !job || !text.trim()}>{mode === "draft" ? "Создать черновик" : mode === "schedule" ? "Запланировать" : "Опубликовать сейчас"}</Button>
+      <Button type="submit" size="sm" disabled={busy || !agentOk || limited || !selected || !job || !text.trim()}>{mode === "draft" ? "Создать черновик" : mode === "schedule" ? "Запланировать" : "Опубликовать сейчас"}</Button>
     </form>
   </section>;
 }

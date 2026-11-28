@@ -57,3 +57,9 @@ export type ServiceInfo = { active: string; sub?: string; result?: string; since
 export function failedServices(services: Record<string, ServiceInfo> | null | undefined): string[] {
   return Object.entries(services ?? {}).filter(([, s]) => s.active === "failed" || (s.result && s.result !== "success")).map(([u]) => u);
 }
+
+/** Buffer TikTok operations need agent 1.2 or newer (1.3 adds rate-limit backoff and single-request refresh). */
+export function agentSupportsBuffer(version?: string | null): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 2));
+}

@@ -16,8 +16,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if s.path=="/buffer":
             assert s.headers["authorization"]=="Bearer BUFKEY"; q=b["query"]; gq.append(q.split("{")[0].strip())
             if "account" in q: d={"account":{"organizations":[{"id":"org1"}]}}
-            elif "channels(" in q: d={"channels":[{"id":"6b00651cece6dfde5f33640c","name":"inverk","service":"tiktok"}]}
-            elif "posts(" in q: d={"posts":{"edges":[{"node":{"id":"p1","text":"hi","status":"draft","dueAt":None,"channelId":"6b00651cece6dfde5f33640c"}}]}}
+            elif "__type" in q: d={"__type":{"fields":[{"name":"id","type":{"kind":"SCALAR","name":"ChannelId"}}]}}
+            elif "channels(" in q: d={"channels":[{"id":"6b00651cece6dfde5f33640c","name":"inverk","service":"tiktok"}],"sent":{"edges":[]},"draft":{"edges":[{"node":{"id":"p1","text":"hi","status":"draft","dueAt":None,"channelId":"6b00651cece6dfde5f33640c"}}]},"scheduled":{"edges":[]}}
             else:
                 inp=b["variables"]["input"]; assert inp["saveToDraft"] is True and inp["mode"]=="addToQueue" and inp["assets"][0]["video"]["url"].startswith("https://")
                 if mode["draft"]=="hang": time.sleep(3)
