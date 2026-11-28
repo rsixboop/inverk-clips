@@ -30,8 +30,11 @@ export const CLIP_STAGES = [STAGES[0],
 export const STATUS: Record<string, { label: string; tone: "muted" | "primary" | "warning" | "destructive" | "info" }> = {
   queued: { label: "В очереди", tone: "muted" }, running: { label: "В работе", tone: "info" }, review: { label: "Ждёт проверки", tone: "warning" },
   paused: { label: "Пауза", tone: "warning" }, blocked: { label: "Заблокировано", tone: "warning" }, failed: { label: "Ошибка", tone: "destructive" },
-  cancelled: { label: "Отменено", tone: "muted" }, succeeded: { label: "Готово", tone: "primary" },
+  cancelled: { label: "Отменено", tone: "muted" }, succeeded: { label: "Готово", tone: "primary" }, completed: { label: "Готово", tone: "primary" },
 };
+/** Live/folder clips are registered as finished jobs with status "completed"; rendered jobs end as "succeeded". Both have a ready MP4. */
+export const READY = ["succeeded", "completed"];
+export const isReady = (status: string) => READY.includes(status);
 export const ACTIVE = ["queued", "running"];
 export const MODES = [{ key: "niche", label: "По нише" }, { key: "link", label: "По ссылке" }, { key: "mixed", label: "Смешанный" }] as const;
 export const LANGS = [{ key: "en", label: "English" }, { key: "ru", label: "Русский" }, { key: "uk", label: "Українська" }] as const;

@@ -22,7 +22,7 @@ export function TikTokPanel({ agentId, version, rows }: { agentId: string; versi
   const posts = rows.filter((r) => r.kind === "buffer:posts" && channels.some((c) => c.row_key === r.data.channel));
   const error = rows.find((r) => r.kind === "buffer:error");
   const clips = useQuery({ queryKey: ["tiktok-ready-clips"], queryFn: async () => {
-    const { data, error } = await supabase.from("jobs").select("id,prompt,caption").eq("status", "succeeded").eq("output_mime", "video/mp4").not("output_path", "is", null).order("finished_at", { ascending: false }).limit(50);
+    const { data, error } = await supabase.from("jobs").select("id,prompt,caption").in("status", ["succeeded", "completed"]).eq("output_mime", "video/mp4").not("output_path", "is", null).order("finished_at", { ascending: false }).limit(50);
     if (error) throw error; return data ?? [];
   } }).data ?? [];
   const selected = channels.find((c) => c.row_key === channel);
