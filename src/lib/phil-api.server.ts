@@ -37,6 +37,15 @@ export async function philApi(request:Request) {
       return reply(200,{request_key:key,state,result});
     }catch(e){return reply(400,{error:e instanceof Error?e.message:"Recorder operation failed"});}
   }
+  if (body.operation === "categories.list" || body.operation === "twitch.suggest") {
+    try {
+      if (body.operation === "categories.list") { const { getCategories } = await import("@/server/categorize.server"); return reply(200, { state: "done", result: await getCategories(owner) }); }
+      const p = body.payload ?? {};
+      if (typeof p.category_id !== "string" || (p.language != null && !/^[a-z]{2}$/.test(String(p.language)))) return reply(400, { error: "Expected {category_id, language?: 'ru'|'en'|...}" });
+      const { suggestStreams } = await import("@/server/twitch-discovery.server");
+      return reply(200, { state: "done", result: await suggestStreams(owner, p.category_id, p.language ?? null) });
+    } catch (e) { return reply(400, { error: e instanceof Error ? e.message : "Discovery failed" }); }
+  }
   if (["tiktokRead", "tiktokRefresh", "tiktokPost", "tiktokStatus"].includes(body.operation)) {
     try {
       const { bufferOperation } = await import("@/server/tiktok-buffer.server");

@@ -10,6 +10,8 @@ export const operations: Record<string,string> = {
   "recorder.streams": "Observed stream history. {cursor?:UUID,limit?:1..50,monitor_id?:UUID}; next_cursor.",
   "recorder.clips": "Owner clip history; source:live|local (default live). {cursor?:UUID,limit?:1..50,monitor_id?:UUID,source?:live|local}; next_cursor. Use highlightUrl for download.",
   "recorder.analysis": "Persisted fresh MP4 speech words, visual description, timestamps, provider ID and unavailable/unknown state. {job_id:UUID}.",
+  "categories.list": "Owner clip categories (id, name, aliases, twitch category, hints). {}. Clips are routed to TikTok accounts by these categories.",
+  "twitch.suggest": "Live Twitch streams right now in an owner category, biggest first, excluding channels already watched. {category_id: from categories.list, language?: 'ru'|'en'|null}. Returns login, name, viewers, title, language, started_at. Read-only; add a channel with recorder.add.",
   tiktokRead: 'Read cached real Buffer TikTok accounts/posts/metrics with timestamps. {agent_id: UUID}. followers is a number only when Buffer exposes it (else followers_note). buffer:error.retry_at means Buffer rate limit: do not refresh or post before it. Auto refresh every 2 h. Up to 50 posts per status per organization.',
   tiktokRefresh: 'Queue read-only Buffer refresh on VPS. {agent_id: UUID}. Returns command_id; poll tiktokStatus. Uses existing VPS key.',
   tiktokStatus: 'Buffer status/errors and VPS command results. {agent_id: UUID, command_id?: UUID,post_id?: 24-hex Buffer ID}. post_id queues an actual read-only Buffer post lookup; poll returned command_id without post_id. Without post_id reads cached mirror. sent = published; command done alone does not mean published.',
