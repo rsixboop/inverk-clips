@@ -6,6 +6,7 @@ import { RefreshCw, Plus, ExternalLink, Copy, Users, Send, AlertTriangle, CheckC
 import { tiktokPost, tiktokRefresh } from "@/lib/vps.functions";
 import { agentSupportsBuffer } from "@/lib/vps-ops";
 import { useClips } from "@/components/clips/useClips";
+import { AutopostPanel } from "./AutopostPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -121,6 +122,8 @@ export function TikTokPanel({ agentId, version, rows }: { agentId: string; versi
         </div>
         {!channels.length && <p className="mt-3 text-xs text-muted-foreground">Подключённые TikTok-аккаунты ещё не получены с VPS.</p>}
       </Panel>
+
+      <AutopostPanel channels={channels.filter((c) => c.data.disconnected !== true)} />
 
       <PublishForm agentId={agentId} agentOk={agentOk} limited={limited} channels={channels} onDone={() => qc.invalidateQueries({ queryKey: ["vps-cmds"] })} />
 

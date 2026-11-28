@@ -116,3 +116,31 @@ export const packStates = createServerFn({ method: "POST" }).middleware([require
   await drainPacks(10_000, context.userId).catch(() => undefined);
   return listPacks(context.userId);
 });
+
+// ---------- autoposting ----------
+const ruleSchema = z.object({
+  enabled: z.boolean(), monitors: z.array(z.string().uuid()).max(50),
+  times: z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)).max(8), mode: z.enum(["schedule", "draft"]), hashtags: z.string().max(200),
+}).strict();
+
+export const autopostGet = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
+  const { getAutopost, listLedger } = await import("@/server/autopost.server");
+  const db = await admin();
+  const { data: monitors } = await db.from("live_monitors").select("id,channel_title,input,platform,archived_at").eq("user_id", context.userId).is("archived_at", null);
+  return { settings: await getAutopost(context.userId), ledger: await listLedger(context.userId), monitors: monitors ?? [] };
+});
+
+export const autopostSave = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ enabled: z.boolean(), max_auto_packs_per_day: z.number().int().min(0).max(60), accounts: z.record(z.string().regex(/^[a-f0-9]{24}$/), ruleSchema) }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { getAutopost, saveAutopost } = await import("@/server/autopost.server");
+    const cur = await getAutopost(context.userId);
+    await saveAutopost(context.userId, { ...cur, ...data });
+    return { ok: true };
+  });
+
+export const autopostRun = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
+  const { drainAutopost } = await import("@/server/autopost.server");
+  const notes = await drainAutopost(25_000, context.userId, true);
+  return { note: notes[context.userId] ?? "автопостинг выключен" };
+});

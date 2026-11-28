@@ -81,6 +81,8 @@ export default {
         waitUntil(drainLive(25_000).catch((e) => console.error("live drain failed", e)));
         const { drainPacks } = await import("./server/pack.server");
         waitUntil(drainPacks(20_000).catch((e) => console.error("pack drain failed", e)));
+        const { drainAutopost } = await import("./server/autopost.server");
+        waitUntil(drainAutopost(15_000).catch((e) => console.error("autopost drain failed", e)));
         return Response.json({ accepted: true }, { status: 202 });
         }
       }

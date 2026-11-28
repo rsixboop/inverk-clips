@@ -1,0 +1,178 @@
+// Autoposting: every enabled TikTok account (a Buffer channel) gets packaged clips from its own streamers at its own
+// local time slots. Runs from the minute cron (at most every 10 min) or on demand. Guarantees:
+// - one clip is posted to at most one account (ledger row "autopost:<packed job>" inserted BEFORE submitting);
+// - one submission per account slot; at most MAX_SUBMITS per run (Buffer requests are rate limited);
+// - submissions reuse the owner's tiktokPost path (agent re-checks the channel; ambiguous outcomes never replayed);
+// - when an account's pool is short, the best fresh raw clips of its streamers are queued for packaging (daily cap).
+import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, composeCaption, localYmd, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
+
+type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
+async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
+
+export const LEDGER = "autopost:";
+const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000;
+export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed"; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
+
+export async function getAutopost(uid: string): Promise<AutopostSettings> {
+  const db = await admin();
+  const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "autopost").maybeSingle();
+  const s = { ...AUTOPOST_DEFAULTS, ...((data?.settings ?? {}) as Partial<AutopostSettings>) };
+  for (const k of Object.keys(s.accounts)) s.accounts[k] = { ...DEFAULT_RULE, ...s.accounts[k] };
+  return s;
+}
+export async function saveAutopost(uid: string, s: AutopostSettings) {
+  const db = await admin();
+  await db.from("provider_configs").upsert({ user_id: uid, provider: "autopost", settings: s as never, updated_at: new Date().toISOString() }, { onConflict: "user_id,provider" });
+}
+
+export async function listLedger(uid: string) {
+  const db = await admin();
+  const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", `${LEDGER}%`).order("updated_at", { ascending: false }).limit(200);
+  const rows = (data ?? []).map((r) => r.settings as LedgerRow);
+  const ids = rows.map((r) => r.cmd_id).filter(Boolean) as string[];
+  const { data: cmds } = ids.length ? await db.from("vps_commands").select("id,status,result,error").in("id", ids) : { data: [] };
+  const byId = new Map((cmds ?? []).map((c) => [c.id, c]));
+  return rows.map((r) => ({ ...r, command: r.cmd_id ? byId.get(r.cmd_id) ?? null : null }));
+}
+
+/** Cron entry: every owner with autoposting enabled. `force` skips the 10-minute pacing (owner pressed "run now"). */
+export async function drainAutopost(budgetMs = 15_000, onlyUser?: string, force = false) {
+  const db = await admin(); const t0 = Date.now();
+  let q = db.from("provider_configs").select("user_id").eq("provider", "autopost").eq("settings->>enabled", "true");
+  if (onlyUser) q = q.eq("user_id", onlyUser);
+  const { data: owners } = await q;
+  const notes: Record<string, string> = {};
+  for (const o of owners ?? []) {
+    if (Date.now() - t0 > budgetMs) break;
+    try { notes[o.user_id] = await runOwner(db, o.user_id, force); }
+    catch (e) { notes[o.user_id] = `ошибка: ${(e as Error).message.slice(0, 200)}`; }
+  }
+  return notes;
+}
+
+async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
+  const s = await getAutopost(uid); const now = new Date();
+  if (!s.enabled) return "выключен";
+  if (!force && s.last_run && now.getTime() - Date.parse(s.last_run) < RUN_EVERY_MS) return "рано";
+  const note = (msg: string) => getAutopost(uid).then((cur) => saveAutopost(uid, { ...cur, last_run: now.toISOString(), last_note: msg })).then(() => msg);
+  s.last_run = now.toISOString(); await saveAutopost(uid, s); // pace first: a failing run never loops every minute
+
+  const { data: agent } = await db.from("vps_agents").select("id,agent_version,last_seen_at").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle();
+  if (!agent?.last_seen_at || now.getTime() - Date.parse(agent.last_seen_at) > 75_000) return note("ждём: VPS не на связи");
+  const { data: mirror } = await db.from("vps_mirror").select("kind,row_key,data,updated_at").eq("agent_id", agent.id).in("kind", ["buffer:channels", "buffer:error"]);
+  const bufErr = (mirror ?? []).find((m) => m.kind === "buffer:error")?.data as { retry_at?: string } | undefined;
+  if (bufErr?.retry_at && Date.parse(bufErr.retry_at) > now.getTime()) return note(`ждём: лимит Buffer до ${bufErr.retry_at}`);
+  const channels = new Map((mirror ?? []).filter((m) => m.kind === "buffer:channels" && (m.data as { service?: string }).service === "tiktok").map((m) => [m.row_key, m.data as { name?: string; disconnected?: boolean }]));
+
+  // Ledger: what is already posted/reserved.
+  const { data: led } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", `${LEDGER}%`).limit(2000);
+  let ledger = (led ?? []).map((r) => r.settings as LedgerRow);
+  // Definite rejections (no Buffer post was created) free the clip and the slot; ambiguous outcomes stay reserved.
+  const subIds = ledger.filter((l) => l.state === "submitted" && l.cmd_id).map((l) => l.cmd_id!);
+  if (subIds.length) {
+    const { data: cmds } = await db.from("vps_commands").select("id,status,error").in("id", subIds).eq("status", "failed");
+    const dead = new Set((cmds ?? []).filter((c) => !/ambiguous/i.test(c.error ?? "")).map((c) => c.id));
+    for (const l of ledger.filter((x) => x.cmd_id && dead.has(x.cmd_id))) await db.from("provider_configs").delete().eq("user_id", uid).eq("provider", `${LEDGER}${l.job_id}`);
+    ledger = ledger.filter((l) => !(l.cmd_id && dead.has(l.cmd_id)));
+  }
+  const usedJobs = new Set(ledger.flatMap((l) => [l.job_id, l.src_job ?? ""]));
+  // due_at is the pacing slot for both modes (drafts too), so a slot is never filled twice.
+  const takenSlots = new Set(ledger.filter((l) => l.state !== "failed" && l.due_at).map((l) => `${l.account}|${l.due_at}`));
+
+  // Packed pool with its source highlight (monitor + ranking signals).
+  const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
+  const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
+  const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds) : { data: [] };
+  const hlBy = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
+  const pool = (packed ?? []).flatMap((j) => {
+    const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
+    if (!h || usedJobs.has(j.id) || usedJobs.has(src)) return [];
+    return [{ job_id: j.id, src, monitor_id: h.monitor_id as string, rank: rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), reason: h.reason as string | null }];
+  }).sort((a, b) => b.rank - a.rank);
+
+  const reserved = new Set<string>(); let submits = 0; const log: string[] = []; const deficits: Record<string, number> = {};
+  for (const [account, rule] of Object.entries(s.accounts)) {
+    if (!rule.enabled || !rule.monitors.length) continue;
+    const ch = channels.get(account);
+    if (!ch) { log.push(`${account.slice(0, 6)}: нет в Buffer`); continue; }
+    if (ch.disconnected) { log.push(`@${ch.name}: отключён в Buffer`); continue; }
+    const free = upcomingSlots(rule.times, now).filter((d) => !takenSlots.has(`${account}|${d.toISOString()}`));
+    const mine = pool.filter((p) => rule.monitors.includes(p.monitor_id) && !reserved.has(p.job_id));
+    deficits[account] = Math.max(0, free.length - mine.length);
+    for (const slot of free) {
+      if (submits >= MAX_SUBMITS) break;
+      const pick = mine.find((p) => !reserved.has(p.job_id)); if (!pick) break;
+      reserved.add(pick.job_id); submits++;
+      const r = await submitOne(db, uid, agent.id, account, ch.name ?? "", rule, pick, slot);
+      log.push(r);
+    }
+  }
+  const packed_now = await topUpPacks(db, uid, s, deficits);
+  return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");
+}
+
+async function submitOne(db: Db, uid: string, agentId: string, account: string, name: string, rule: AutopostSettings["accounts"][string], pick: { job_id: string; src: string; monitor_id: string; reason: string | null }, slot: Date): Promise<string> {
+  const key = `${LEDGER}${pick.job_id}`; const at = new Date().toISOString();
+  const base: LedgerRow = { job_id: pick.job_id, src_job: pick.src, account, due_at: slot.toISOString(), mode: rule.mode, state: "submitting", at };
+  // Barrier: the unique (user, provider) row makes a second run/account unable to take the same clip.
+  const { error: dup } = await db.from("provider_configs").insert({ user_id: uid, provider: key, settings: base as never });
+  if (dup) return `@${name}: клип уже занят`;
+  const caption = await makeCaption(db, uid, pick, rule.hashtags);
+  await db.from("jobs").update({ caption }).eq("id", pick.job_id).eq("user_id", uid);
+  try {
+    const { bufferOperation } = await import("./tiktok-buffer.server");
+    const r = await bufferOperation(uid, "tiktokPost", { agent_id: agentId, job_id: pick.job_id, channel_id: account, authorized_channel_id: account, text: caption,
+      mode: rule.mode === "draft" ? "draft" : "schedule", ...(rule.mode === "schedule" ? { due_at: slot.toISOString() } : {}) }) as { command_id?: string };
+    await db.from("provider_configs").update({ settings: { ...base, state: "submitted", cmd_id: r.command_id, caption } as never, updated_at: new Date().toISOString() }).eq("user_id", uid).eq("provider", key);
+    return `@${name}: ${rule.mode === "schedule" ? `на ${slot.toISOString().slice(11, 16)} UTC` : "черновик"}`;
+  } catch (e) {
+    // Rejected before any Buffer command existed (validation, agent check): free the clip for a later run.
+    await db.from("provider_configs").delete().eq("user_id", uid).eq("provider", key);
+    return `@${name}: ${(e as Error).message.slice(0, 120)}`;
+  }
+}
+
+const CAPTION_PROMPT = `You write TikTok captions in Russian for short clips cut from live streams (games, reactions, banter).
+Write ONE hook line (max 100 characters) that makes people watch to the end: tease the situation, never spoil the punchline, no false claims, no clickbait lies, at most one emoji, no hashtags in the hook.
+Then 3-5 relevant hashtags (game, streamer community, topic), lowercase where natural.
+Return strict JSON {"hook": string, "hashtags": [string]}.`;
+
+async function makeCaption(db: Db, uid: string, pick: { src: string; monitor_id: string; reason: string | null }, hashtags: string): Promise<string> {
+  const { data: mon } = await db.from("live_monitors").select("channel_title,input,stats").eq("id", pick.monitor_id).maybeSingle();
+  const channel = mon?.channel_title ?? mon?.input ?? null;
+  const { data: ca } = await db.from("clip_analysis").select("description,words").eq("job_id", pick.src).eq("user_id", uid).limit(1).maybeSingle();
+  const words = Array.isArray(ca?.words) ? (ca!.words as { word?: string }[]).map((w) => w.word ?? "").join(" ").slice(0, 1500) : "";
+  const game = (mon?.stats as { last_game?: string } | null)?.last_game ?? "";
+  try {
+    const { aiRespond } = await import("@/lib/providers/llm.server");
+    const r = await aiRespond({ instructions: CAPTION_PROMPT, input: [{ role: "user", content: `Streamer: ${channel ?? "unknown"}\nGame/scene: ${game || "unknown"}\nWhy this moment was picked: ${pick.reason ?? "chat reaction spike"}\nVisual description: ${(ca?.description ?? "").slice(0, 1200)}\nSpeech: ${words || "unavailable"}` }] }, { task: "caption", json: true, maxTokens: 300, userId: uid });
+    const j = JSON.parse(r.output_text) as { hook?: string; hashtags?: unknown };
+    const tags = Array.isArray(j.hashtags) ? j.hashtags.map((t) => `#${String(t).replace(/^#/, "").replace(/\s+/g, "")}`) : [];
+    if (j.hook) return composeCaption(j.hook, channel, hashtags, tags);
+  } catch { /* fall back to the recorded reason */ }
+  return composeCaption((pick.reason ?? "Момент со стрима").replace(/^речь:\s*/i, ""), channel, hashtags);
+}
+
+/** Keep each account's pool ahead of its slots: queue the best fresh raw clips of its streamers for packaging. */
+async function topUpPacks(db: Db, uid: string, s: AutopostSettings, deficits: Record<string, number>): Promise<number> {
+  const today = localYmd(new Date());
+  let done = s.packs_day === today ? s.packs_today ?? 0 : 0;
+  const need = Object.entries(deficits).filter(([, n]) => n > 0);
+  if (!need.length || done >= s.max_auto_packs_per_day) return 0;
+  const { data: packs } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", "pack:%").limit(2000);
+  const packedSrc = new Set((packs ?? []).map((p) => (p.settings as { src_job: string }).src_job));
+  const since = new Date(Date.now() - FRESH_MS).toISOString();
+  const { requestPack } = await import("./pack.server");
+  let queued = 0;
+  for (const [account, n] of need) {
+    const monitors = s.accounts[account]!.monitors;
+    const { data: raw } = await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at").eq("user_id", uid).eq("status", "done").in("monitor_id", monitors).gte("created_at", since).not("job_id", "is", null).limit(200);
+    const cands = ((raw ?? []) as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id)).sort((a, b) => rankScore(b) - rankScore(a)).slice(0, n + 1);
+    for (const c of cands) {
+      if (done >= s.max_auto_packs_per_day) break;
+      try { await requestPack(uid, c.job_id); packedSrc.add(c.job_id); done++; queued++; } catch { /* not packable (e.g. folder clip) */ }
+    }
+  }
+  if (queued) { const cur = await getAutopost(uid); await saveAutopost(uid, { ...cur, packs_day: today, packs_today: done }); }
+  return queued;
+}
