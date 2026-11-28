@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
-import { packClip, packStates } from "@/lib/ai.functions";
+import { packClip, packStates, categoriesGet } from "@/lib/ai.functions";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Film, Search } from "lucide-react";
 import { AppShell } from "@/components/studio/AppShell";
@@ -39,6 +39,9 @@ function Clips() {
   const [filter, setFilter] = useState<Filter>("all");
   const [period, setPeriod] = useState<Period>("all");
   const [channel, setChannel] = useState("");
+  const [cat, setCat] = useState("");
+  const getCats = useServerFn(categoriesGet);
+  const cats = useQuery({ queryKey: ["categories"], queryFn: () => getCats() }).data ?? [];
   const [q, setQ] = useState("");
   const [shown, setShown] = useState(PAGE);
 
@@ -48,9 +51,10 @@ function Clips() {
     const now = Date.now(); const needle = q.trim().toLowerCase();
     return clips.filter((c) => (filter === "all" || c.source === filter)
       && (!channel || c.channel === channel)
+      && (!cat || (cat === "none" ? !c.category?.id : c.category?.id === cat))
       && now - Date.parse(c.at) <= PERIOD_MS[period]
       && (!needle || `${c.title} ${c.reason ?? ""} ${c.job.caption ?? ""}`.toLowerCase().includes(needle)));
-  }, [clips, filter, channel, period, q]);
+  }, [clips, filter, channel, period, q, cat]);
 
   return (
     <div>
@@ -62,6 +66,11 @@ function Clips() {
         ]} />
         <Segmented value={period} onChange={(v) => { setPeriod(v); setShown(PAGE); }} items={[{ key: "24h", label: "24 ч" }, { key: "7d", label: "7 дней" }, { key: "all", label: "Всё время" }]} />
         <div className="flex flex-1 gap-2">
+          {cats.length > 0 && (
+            <select aria-label="Категория" value={cat} onChange={(e) => { setCat(e.target.value); setShown(PAGE); }} className="h-9 rounded-md border border-input bg-background px-2 text-xs">
+              <option value="">Все категории</option>{cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}<option value="none">Без категории</option>
+            </select>
+          )}
           {channels.length > 1 && (
             <select aria-label="Канал" value={channel} onChange={(e) => { setChannel(e.target.value); setShown(PAGE); }} className="h-9 rounded-md border border-input bg-background px-2 text-xs">
               <option value="">Все каналы</option>{channels.map((c) => <option key={c} value={c}>{c}</option>)}
@@ -82,7 +91,7 @@ function Clips() {
       ) : (
         <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {list.slice(0, shown).map((c) => <ClipCard key={c.job.id} clip={c} pack={packBy.get(c.job.id)} onPack={onPack} />)}
+            {list.slice(0, shown).map((c) => <ClipCard key={c.job.id} clip={c} pack={packBy.get(c.job.id)} onPack={onPack} categories={cats} />)}
           </div>
           {list.length > shown && <div className="mt-4 text-center"><Button variant="secondary" size="sm" onClick={() => setShown((n) => n + PAGE)}>Показать ещё · осталось {list.length - shown}</Button></div>}
         </>

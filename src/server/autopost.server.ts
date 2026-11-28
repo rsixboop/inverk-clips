@@ -4,7 +4,7 @@
 // - one submission per account slot; at most MAX_SUBMITS per run (Buffer requests are rate limited);
 // - submissions reuse the owner's tiktokPost path (agent re-checks the channel; ambiguous outcomes never replayed);
 // - when an account's pool is short, the best fresh raw clips of its streamers are queued for packaging (daily cap).
-import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, composeCaption, localYmd, queueAllowance, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
+import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, composeCaption, localYmd, queueAllowance, fitsAccount, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
 import { agentSupportsQueue } from "@/lib/vps-ops";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
@@ -94,16 +94,17 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   const pool = (packed ?? []).flatMap((j) => {
     const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
     if (!h || usedJobs.has(j.id) || usedJobs.has(src)) return [];
-    return [{ job_id: j.id, src, monitor_id: h.monitor_id as string, rank: rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), reason: h.reason as string | null }];
+    const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
+    return [{ job_id: j.id, src, category, monitor_id: h.monitor_id as string, rank: rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), reason: h.reason as string | null }];
   }).sort((a, b) => b.rank - a.rank);
 
   const reserved = new Set<string>(); let submits = 0; const log: string[] = []; const deficits: Record<string, number> = {};
   for (const [account, rule] of Object.entries(s.accounts)) {
-    if (!rule.enabled || !rule.monitors.length) continue;
+    if (!rule.enabled || (!rule.categories.length && !rule.monitors.length)) continue;
     const ch = channels.get(account);
     if (!ch) { log.push(`${account.slice(0, 6)}: нет в Buffer`); continue; }
     if (ch.disconnected) { log.push(`@${ch.name}: отключён в Buffer`); continue; }
-    const mine = pool.filter((p) => rule.monitors.includes(p.monitor_id) && !reserved.has(p.job_id));
+    const mine = pool.filter((p) => fitsAccount(rule, p) && !reserved.has(p.job_id));
     let free: (Date | null)[];
     if (rule.mode === "queue") {
       // Buffer picks the time (its posting schedule, tuned to the audience); we only pace the volume.
@@ -184,9 +185,15 @@ async function topUpPacks(db: Db, uid: string, s: AutopostSettings, deficits: Re
   const { requestPack } = await import("./pack.server");
   let queued = 0;
   for (const [account, n] of need) {
-    const monitors = s.accounts[account]!.monitors;
-    const { data: raw } = await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at").eq("user_id", uid).eq("status", "done").in("monitor_id", monitors).gte("created_at", since).not("job_id", "is", null).limit(200);
-    const cands = ((raw ?? []) as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id)).sort((a, b) => rankScore(b) - rankScore(a)).slice(0, n + 1);
+    const rule = s.accounts[account]!;
+    let hq = db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at").eq("user_id", uid).eq("status", "done").gte("created_at", since).not("job_id", "is", null).limit(300);
+    if (rule.monitors.length) hq = hq.in("monitor_id", rule.monitors);
+    const { data: raw } = await hq;
+    const ids = (raw ?? []).map((r) => r.job_id as string);
+    const { data: rawJobs } = ids.length ? await db.from("jobs").select("id,plan").in("id", ids) : { data: [] };
+    const catOf = new Map((rawJobs ?? []).map((j) => [j.id, ((j.plan as { category?: { id?: string | null } | null } | null)?.category?.id) ?? null]));
+    const cands = ((raw ?? []) as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id) && fitsAccount(rule, { category: catOf.get(c.job_id) ?? null, monitor_id: c.monitor_id }))
+      .sort((a, b) => rankScore(b) - rankScore(a)).slice(0, n + 1);
     for (const c of cands) {
       if (done >= s.max_auto_packs_per_day) break;
       try { await requestPack(uid, c.job_id); packedSrc.add(c.job_id); done++; queued++; } catch { /* not packable (e.g. folder clip) */ }

@@ -9,6 +9,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { PERMISSIONS } from "@/lib/job-meta";
 import { LivePanel } from "@/components/studio/LivePanel";
 import { FolderPanel } from "@/components/studio/FolderPanel";
+import { TwitchSuggest } from "@/components/studio/TwitchSuggest";
 import { PageHeader, Segmented, EmptyState, Pill } from "@/components/layout/Page";
 import { Button } from "@/components/ui/button";
 
@@ -34,7 +35,7 @@ function Sources() {
       <Segmented className="mb-4" value={tab} onChange={setTab} items={[
         { key: "live", label: "Каналы" }, { key: "folder", label: "Папка записей" }, { key: "files", label: `Файлы · ${list.length}` },
       ]} />
-      {tab === "live" && <LivePanel adding={adding} setAdding={setAdding} />}
+      {tab === "live" && <div className="space-y-4"><LivePanel adding={adding} setAdding={setAdding} /><TwitchSuggest /></div>}
       {tab === "folder" && <FolderPanel />}
       {tab === "files" && <Files list={list} />}
     </div>

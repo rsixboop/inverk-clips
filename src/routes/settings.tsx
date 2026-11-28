@@ -6,6 +6,7 @@ import { providerStatus } from "@/lib/jobs.functions";
 import { PageHeader, Panel, Pill } from "@/components/layout/Page";
 import { RecorderSetup } from "@/components/studio/LivePanel";
 import { AiPanel } from "@/components/settings/AiPanel";
+import { CategoriesPanel } from "@/components/settings/CategoriesPanel";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({ meta: [
@@ -51,6 +52,8 @@ function Settings() {
           <Pill tone="info">Buffer</Pill>
         </div>
       </Panel>
+
+      <CategoriesPanel />
 
       <AiPanel />
 

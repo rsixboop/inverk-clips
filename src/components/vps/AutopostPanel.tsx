@@ -3,22 +3,24 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Bot, Play, Save } from "lucide-react";
-import { autopostGet, autopostSave, autopostRun } from "@/lib/ai.functions";
+import { autopostGet, autopostSave, autopostRun, categoriesGet } from "@/lib/ai.functions";
 import { Panel, Pill, Segmented, fmtAgo } from "@/components/layout/Page";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 
-type Rule = { enabled: boolean; monitors: string[]; times: string[]; mode: "queue" | "schedule" | "draft"; hashtags: string; per_day: number; queue_max: number };
+type Rule = { enabled: boolean; categories: string[]; monitors: string[]; times: string[]; mode: "queue" | "schedule" | "draft"; hashtags: string; per_day: number; queue_max: number };
 type Row = { row_key: string; data: any };
-const DEF: Rule = { enabled: false, monitors: [], times: ["13:00", "18:00", "21:30"], mode: "queue", hashtags: "", per_day: 2, queue_max: 4 };
+const DEF: Rule = { enabled: false, categories: [], monitors: [], times: ["13:00", "18:00", "21:30"], mode: "queue", hashtags: "", per_day: 2, queue_max: 4 };
 const oslo = (iso: string) => new Date(iso).toLocaleString("ru-RU", { timeZone: "Europe/Oslo", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 export function AutopostPanel({ channels }: { channels: Row[] }) {
   const get = useServerFn(autopostGet); const save = useServerFn(autopostSave); const run = useServerFn(autopostRun); const qc = useQueryClient();
   const q = useQuery({ queryKey: ["autopost"], queryFn: () => get(), refetchInterval: 30000 });
   const d = q.data;
+  const getCats = useServerFn(categoriesGet);
+  const cats = useQuery({ queryKey: ["categories"], queryFn: () => getCats() }).data ?? [];
   const [enabled, setEnabled] = useState(false); const [maxPacks, setMaxPacks] = useState(12);
   const [rules, setRules] = useState<Record<string, Rule>>({}); const [timesText, setTimesText] = useState<Record<string, string>>({});
   const [dirty, setDirty] = useState(false); const [busy, setBusy] = useState(false);
@@ -72,7 +74,16 @@ export function AutopostPanel({ channels }: { channels: Row[] }) {
                   <label className="flex items-center gap-2 text-xs">{r.enabled ? "постит" : "не постит"}<Switch checked={r.enabled} onCheckedChange={(v) => upd(c.row_key, { enabled: v })} /></label>
                 </div>
                 <div className="space-y-1">
-                  <div className="label-xs">Стримеры этого аккаунта</div>
+                  <div className="label-xs">Категории</div>
+                  {!cats.length && <p className="text-[11px] text-warning">Создайте категории в «Настройки → Категории клипов».</p>}
+                  <div className="flex flex-wrap gap-1.5">{cats.map((k) => {
+                    const on = r.categories.includes(k.id);
+                    return <button key={k.id} type="button" onClick={() => upd(c.row_key, { categories: on ? r.categories.filter((x) => x !== k.id) : [...r.categories, k.id] })}
+                      className={cn("rounded-full border px-2.5 py-1 text-xs", on ? "border-primary bg-primary/15 text-primary" : "border-border text-muted-foreground hover:text-foreground")}>{k.name}</button>;
+                  })}</div>
+                </div>
+                <div className="space-y-1">
+                  <div className="label-xs">Только эти стримеры <span className="normal-case tracking-normal">(необязательно)</span></div>
                   <div className="flex flex-wrap gap-1.5">{d.monitors.map((m) => {
                     const on = r.monitors.includes(m.id);
                     return <button key={m.id} type="button" onClick={() => upd(c.row_key, { monitors: on ? r.monitors.filter((x) => x !== m.id) : [...r.monitors, m.id] })}
@@ -117,7 +128,7 @@ export function AutopostPanel({ channels }: { channels: Row[] }) {
             {!recent.length && <p className="text-xs text-muted-foreground">Пока ничего.</p>}
             {recent.map((l) => <LedgerItem key={l.job_id} l={l} account={name(l.account)} />)}</div>
         </div>
-        {d.monitors.length > 0 && Object.values(rules).some((r) => r.enabled && !r.monitors.length) && <p className="text-xs text-warning">У включённого аккаунта не выбраны стримеры — он ничего не опубликует.</p>}
+        {Object.values(rules).some((r) => r.enabled && !r.monitors.length && !r.categories.length) && <p className="text-xs text-warning">У включённого аккаунта не выбраны ни категории, ни стримеры — он ничего не опубликует.</p>}
       </div>
     </Panel>
   );

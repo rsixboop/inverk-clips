@@ -15,6 +15,7 @@ export type Clip = {
   trigger: string | null;
   chatters: number | null;
   at: string;
+  category: { id: string | null; name: string | null; source: string; confidence: number } | null;
 };
 
 export type Monitor = { id: string; channel_title: string | null; input: string; platform: string };
@@ -51,7 +52,7 @@ export function useClips() {
     const byHl = new Map(hl.map((h) => [h.id as string, h]));
     const byMon = new Map(monitors.map((m) => [m.id, m]));
     return (jobs.data ?? []).map((j) => {
-      const plan = (j.plan ?? {}) as unknown as { packaged_from?: string; live?: { highlight_id?: string } | null };
+      const plan = (j.plan ?? {}) as unknown as { packaged_from?: string; live?: { highlight_id?: string } | null; category?: Clip["category"] };
       const h = byJob.get(j.id) ?? (plan.packaged_from && plan.live?.highlight_id ? byHl.get(plan.live.highlight_id) : undefined);
       const m = h ? byMon.get(h.monitor_id) : undefined;
       const folder = j.route === "live" && !h && (j.prompt ?? "").startsWith(LOCAL_PREFIX);
@@ -62,7 +63,7 @@ export function useClips() {
       return {
         job: j, source, channel, platform: m?.platform ?? null, title,
         reason: h?.reason ?? h?.detail ?? null, trigger: h?.trigger ?? null, chatters: h?.chatters ?? null,
-        at: j.finished_at ?? j.created_at,
+        at: j.finished_at ?? j.created_at, category: plan.category ?? null,
       };
     }).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   }, [jobs.data, hl, monitors]);

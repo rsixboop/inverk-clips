@@ -4,7 +4,8 @@
 export const AUTOPOST_TZ = "Europe/Oslo";
 export type AccountRule = {
   enabled: boolean;
-  monitors: string[];            // live_monitors ids whose clips fit this account ([] = none)
+  categories: string[];          // owner category ids this account posts ([] = any category)
+  monitors: string[];            // optional streamer filter: live_monitors ids ([] = any streamer)
   times: string[];               // "HH:MM" local posting slots per day (mode schedule/draft)
   mode: "queue" | "schedule" | "draft"; // queue = Buffer's own posting slots; schedule = our slots; draft = owner confirms in Buffer
   per_day: number;               // queue mode: posts handed to Buffer per local day
@@ -13,7 +14,7 @@ export type AccountRule = {
 };
 export type AutopostSettings = { enabled: boolean; accounts: Record<string, AccountRule>; max_auto_packs_per_day: number; last_run?: string | undefined; last_note?: string | undefined; packs_day?: string | undefined; packs_today?: number | undefined };
 export const AUTOPOST_DEFAULTS: AutopostSettings = { enabled: false, accounts: {}, max_auto_packs_per_day: 12 };
-export const DEFAULT_RULE: AccountRule = { enabled: false, monitors: [], times: ["13:00", "18:00", "21:30"], mode: "queue", per_day: 2, queue_max: 4, hashtags: "" };
+export const DEFAULT_RULE: AccountRule = { enabled: false, categories: [], monitors: [], times: ["13:00", "18:00", "21:30"], mode: "queue", per_day: 2, queue_max: 4, hashtags: "" };
 
 /** Queue mode pacing: how many posts may be handed to Buffer now. */
 export function queueAllowance(rule: Pick<AccountRule, "per_day" | "queue_max">, submittedToday: number, waitingInBuffer: number): number {
@@ -69,4 +70,12 @@ export function composeCaption(hook: string, channel: string | null, hashtags: s
   const clean = hook.replace(/\s+/g, " ").trim().slice(0, 150);
   const tags = [...new Set([...hashtags.split(/\s+/), ...aiTags].map((t) => t.trim()).filter((t) => /^#[\p{L}\p{N}_]{2,30}$/u.test(t)))].slice(0, 8);
   return [clean, channel ? `🎮 ${channel}` : "", tags.join(" ")].filter(Boolean).join("\n").slice(0, 2200);
+}
+
+/** A clip fits an account when it matches its categories (if any) and streamers (if any); at least one filter must be set. */
+export function fitsAccount(rule: Pick<AccountRule, "categories" | "monitors">, clip: { category: string | null; monitor_id: string }): boolean {
+  if (!rule.categories.length && !rule.monitors.length) return false;
+  if (rule.categories.length && (!clip.category || !rule.categories.includes(clip.category))) return false;
+  if (rule.monitors.length && !rule.monitors.includes(clip.monitor_id)) return false;
+  return true;
 }

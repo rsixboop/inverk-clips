@@ -63,13 +63,13 @@ export async function youtubeStep(m: Monitor): Promise<{ patch: Patch; events: C
   }
 }
 
-async function twitchStatus(login: string): Promise<{ live: boolean; startedAt?: string; title?: string } | null> {
+async function twitchStatus(login: string): Promise<{ live: boolean; startedAt?: string; title?: string; game?: string } | null> {
   if (!twitchHelixConfigured()) return null;
   const r = await fetch(`https://connector-gateway.lovable.dev/twitch/streams?user_login=${encodeURIComponent(login)}`, {
     headers: { Authorization: `Bearer ${process.env["LOVABLE_API_KEY"]}`, "X-Connection-Api-Key": process.env["TWITCH_API_KEY"]! }, signal: AbortSignal.timeout(8000) });
   if (!r.ok) throw new LiveError(`Twitch API ${r.status}: ${(await r.text()).slice(0, 160)}`, r.status >= 500 ? "retry" : "blocked");
   const s = (await r.json() as any).data?.[0];
-  return s ? { live: true, startedAt: s.started_at, title: s.user_name } : { live: false };
+  return s ? { live: true, startedAt: s.started_at, title: s.user_name, ...(s.game_name ? { game: String(s.game_name).slice(0, 120) } : {}) } : { live: false };
 }
 
 /** Anonymous read-only IRC session (Twitch documents justinfan logins for read-only chat). */
@@ -97,7 +97,7 @@ export function sampleTwitchChat(login: string, ms: number): Promise<{ events: C
   });
 }
 
-export async function twitchStep(m: Monitor, sampleMs: number): Promise<{ patch: Patch; events: ChatEvent[]; continuous: boolean }> {
+export async function twitchStep(m: Monitor, sampleMs: number): Promise<{ patch: Patch; events: ChatEvent[]; continuous: boolean; game?: string | undefined }> {
   const p = parseLiveInput(m.input); if (!p || p.platform !== "twitch") throw new LiveError("Не распознан Twitch-адрес", "blocked");
   const st = await twitchStatus(p.login);
   if (st && !st.live) return { patch: { status: "offline", status_detail: "Канал не в эфире (Twitch API)", channel_id: p.login, next_poll_at: iso(2 * 60_000) }, events: [], continuous: false };
@@ -105,7 +105,7 @@ export async function twitchStep(m: Monitor, sampleMs: number): Promise<{ patch:
   if (!joined) throw new LiveError("Не удалось подключиться к чату Twitch", "retry");
   const statusNote = st ? "Эфир подтверждён Twitch API" : "Статус эфира не проверен (нет подключения Twitch); чат читается анонимно";
   return { patch: { status: st ? "live" : "resolving", observation: st ? "live" : "unknown", observation_error: st ? null : "Twitch Helix connection missing; IRC does not prove live status", status_detail: `${statusNote} · выборка ${Math.round(sampleMs / 1000)} с: ${events.length} сообщ.`, channel_id: p.login, channel_title: st?.title ?? p.login,
-    ...(st?.startedAt ? { stream_started_at: st.startedAt } : {}), next_poll_at: iso(st ? 60_000 : 120_000) }, events, continuous: false };
+    ...(st?.startedAt ? { stream_started_at: st.startedAt } : {}), next_poll_at: iso(st ? 60_000 : 120_000) }, events, continuous: false, game: st?.game };
 }
 
 const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
@@ -133,7 +133,8 @@ export async function advanceMonitor(db: Admin, id: string, sampleMs: number): P
   if (control?.paused) { await db.from("live_monitors").update({ lease: null, lease_until: null }).eq("id", id).eq("lease", lease); return false; }
   let patch: Patch;
   try {
-    const step = m.platform === "youtube" ? await youtubeStep(m) : await twitchStep(m, sampleMs);
+    const step: { patch: Patch; events: ChatEvent[]; continuous: boolean; game?: string | undefined } = m.platform === "youtube" ? await youtubeStep(m) : await twitchStep(m, sampleMs);
+    if (step.game) await recordTwitchGame(db, m, step.game).catch(() => undefined);
     const state: DetectorState = m.stats?.detector ?? emptyDetector();
     const windows = feed(state, step.events, Date.now(), step.continuous);
     await persistWindows(db, m, (step.patch["stream_started_at"] as string | undefined) ?? m.stream_started_at, windows);
@@ -151,6 +152,16 @@ export async function advanceMonitor(db: Admin, id: string, sampleMs: number): P
     if (error) console.error("stream observation persistence failed", error.code);
   }
   return true;
+}
+
+import { TWITCH_NOTE } from "@/lib/categories";
+/** The streamer-chosen Twitch category is authoritative for "what game is this clip". Logged into the scene timeline
+ * (activity "unknown" + TWITCH_NOTE, confidence 1) when it changes, at most every 5 minutes otherwise. */
+async function recordTwitchGame(db: Admin, m: Monitor, game: string) {
+  const { data: last } = await db.from("live_scene_checks").select("game,frame_at").eq("monitor_id", m.id).eq("note", TWITCH_NOTE).order("frame_at", { ascending: false }).limit(1).maybeSingle();
+  if (last && last.game === game && Date.now() - Date.parse(last.frame_at) < 5 * 60_000) return;
+  const at = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
+  await db.from("live_scene_checks").upsert({ monitor_id: m.id, user_id: m.user_id, frame_at: at, game, activity: "unknown", confidence: 1, note: TWITCH_NOTE }, { onConflict: "monitor_id,frame_at" });
 }
 
 /** Background drain: advance every due monitor in parallel within the budget. */

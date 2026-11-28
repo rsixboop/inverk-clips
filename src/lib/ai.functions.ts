@@ -119,7 +119,7 @@ export const packStates = createServerFn({ method: "POST" }).middleware([require
 
 // ---------- autoposting ----------
 const ruleSchema = z.object({
-  enabled: z.boolean(), monitors: z.array(z.string().uuid()).max(50),
+  enabled: z.boolean(), categories: z.array(z.string().max(40)).max(30), monitors: z.array(z.string().uuid()).max(50),
   times: z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)).max(8), mode: z.enum(["queue", "schedule", "draft"]), hashtags: z.string().max(200),
   per_day: z.number().int().min(1).max(10), queue_max: z.number().int().min(1).max(10),
 }).strict();
@@ -145,3 +145,88 @@ export const autopostRun = createServerFn({ method: "POST" }).middleware([requir
   const notes = await drainAutopost(25_000, context.userId, true);
   return { note: notes[context.userId] ?? "автопостинг выключен" };
 });
+
+// ---------- categories (owner-defined; nothing is hard-coded) ----------
+const catSchema = z.object({ id: z.string().max(40).optional(), name: z.string().min(1).max(60), aliases: z.array(z.string().max(60)).max(12), hints: z.string().max(600), twitch: z.string().max(80) }).strict();
+
+export const categoriesGet = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
+  const { getCategories } = await import("@/server/categorize.server");
+  return getCategories(context.userId);
+});
+
+export const categoriesSave = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ items: z.array(catSchema).max(30) }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { saveCategories } = await import("@/server/categorize.server");
+    const { sanitizeCategories } = await import("@/lib/categories");
+    const items = sanitizeCategories(data.items);
+    await saveCategories(context.userId, items);
+    return items;
+  });
+
+/** Owner correction of a clip's category (source "owner"); packaged copies follow. */
+export const setClipCategory = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ job_id: z.string().uuid(), category_id: z.string().max(40).nullable() }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { getCategories, syncPackaged } = await import("@/server/categorize.server");
+    const db = await admin();
+    const cats = await getCategories(context.userId);
+    const c = data.category_id ? cats.find((x) => x.id === data.category_id) : null;
+    if (data.category_id && !c) throw new Error("Нет такой категории");
+    const { data: job } = await db.from("jobs").select("id,plan").eq("id", data.job_id).eq("user_id", context.userId).maybeSingle();
+    if (!job) throw new Error("Клип не найден");
+    const plan = (job.plan ?? {}) as { packaged_from?: string };
+    const src = plan.packaged_from ?? job.id;
+    const cat = { id: c?.id ?? null, name: c?.name ?? null, game: null, confidence: 1, source: "owner" as const, at: new Date().toISOString() };
+    const { data: srcJob } = await db.from("jobs").select("plan").eq("id", src).eq("user_id", context.userId).maybeSingle();
+    await db.from("jobs").update({ plan: { ...((srcJob?.plan ?? {}) as object), category: cat } as never }).eq("id", src).eq("user_id", context.userId);
+    await syncPackaged(db, context.userId, src, cat);
+    return cat;
+  });
+
+/** Re-run categorization for recent clips (after editing categories). Bounded; vision only where needed. */
+export const recategorize = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
+  const db = await admin();
+  const { data } = await db.from("jobs").select("id,plan").eq("user_id", context.userId).eq("route", "live").gte("created_at", new Date(Date.now() - 72 * 3600_000).toISOString()).is("plan->>packaged_from", null).limit(200);
+  let reset = 0;
+  for (const j of data ?? []) {
+    const p = (j.plan ?? {}) as { category?: { source?: string } };
+    if (p.category && p.category.source !== "owner") { const { category: _c, ...rest } = p as Record<string, unknown>; await db.from("jobs").update({ plan: rest as never }).eq("id", j.id); reset++; }
+  }
+  const { drainCategorize } = await import("@/server/categorize.server");
+  await drainCategorize(20_000, context.userId, 8);
+  return { reset };
+});
+
+// ---------- Twitch discovery (Helix via the connector gateway) ----------
+async function helix(path: string) {
+  const key = process.env["TWITCH_API_KEY"], gw = process.env["LOVABLE_API_KEY"];
+  if (!key || !gw) throw new Error("Twitch API не подключён");
+  const r = await fetch(`https://connector-gateway.lovable.dev/twitch/${path}`, { headers: { Authorization: `Bearer ${gw}`, "X-Connection-Api-Key": key }, signal: AbortSignal.timeout(10_000) });
+  if (!r.ok) throw new Error(`Twitch API ${r.status}: ${(await r.text()).slice(0, 120)}`);
+  return r.json() as Promise<{ data?: Record<string, unknown>[] }>;
+}
+
+export const twitchSearchCategories = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ query: z.string().min(2).max(80) }).strict().parse(d))
+  .handler(async ({ data }) => {
+    const j = await helix(`search/categories?query=${encodeURIComponent(data.query)}&first=10`);
+    return (j.data ?? []).map((g) => ({ id: String(g["id"]), name: String(g["name"]) }));
+  });
+
+/** Live streams right now in a category's Twitch game, biggest first, excluding channels already watched. */
+export const twitchSuggest = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => z.object({ category_id: z.string().max(40), language: z.string().regex(/^[a-z]{2}$/).nullable() }).strict().parse(d))
+  .handler(async ({ data, context }) => {
+    const { getCategories } = await import("@/server/categorize.server");
+    const cat = (await getCategories(context.userId)).find((c) => c.id === data.category_id);
+    if (!cat?.twitch) throw new Error("У категории не указана категория Twitch");
+    const g = await helix(`games?name=${encodeURIComponent(cat.twitch)}`);
+    const gameId = g.data?.[0]?.["id"]; if (!gameId) throw new Error(`Twitch не нашёл категорию «${cat.twitch}»`);
+    const s = await helix(`streams?game_id=${encodeURIComponent(String(gameId))}&first=30${data.language ? `&language=${data.language}` : ""}`);
+    const db = await admin();
+    const { data: mons } = await db.from("live_monitors").select("input,channel_title").eq("user_id", context.userId).is("archived_at", null);
+    const watched = new Set((mons ?? []).flatMap((m) => [String(m.channel_title ?? "").toLowerCase(), String(m.input ?? "").toLowerCase().replace(/.*twitch\.tv\//, "").replace(/\/.*/, "")]));
+    return (s.data ?? []).map((x) => ({ login: String(x["user_login"]), name: String(x["user_name"]), viewers: Number(x["viewer_count"] ?? 0), title: String(x["title"] ?? "").slice(0, 140), language: String(x["language"] ?? ""), started_at: String(x["started_at"] ?? "") }))
+      .filter((x) => !watched.has(x.login.toLowerCase()) && !watched.has(x.name.toLowerCase()));
+  });
