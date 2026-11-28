@@ -1,46 +1,80 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { useServerFn } from "@tanstack/react-start";
-import { toast } from "sonner";
-import { Download, Copy } from "lucide-react";
+import { useMemo, useState } from "react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { Film, Search } from "lucide-react";
 import { AppShell } from "@/components/studio/AppShell";
-import { useOutputUrl } from "@/components/studio/useOutputUrl";
+import { PageHeader, EmptyState, Segmented } from "@/components/layout/Page";
+import { ClipCard } from "@/components/clips/ClipCard";
+import { useClips, type ClipSource } from "@/components/clips/useClips";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { useJobs, type Job } from "@/hooks/use-jobs";
-import { getOutputUrl } from "@/lib/jobs.functions";
 
 export const Route = createFileRoute("/library")({
   head: () => ({ meta: [
-    { title: "Библиотека — Inverk Clips" }, { name: "description", content: "Готовые MP4 и подписи для TikTok." },
-    { property: "og:title", content: "Библиотека — Inverk Clips" }, { property: "og:description", content: "Готовые MP4 и подписи." },
+    { title: "Клипы — Inverk Clips" }, { name: "description", content: "Все готовые MP4: моменты эфиров, записи из папки и ролики." },
+    { property: "og:title", content: "Клипы — Inverk Clips" }, { property: "og:description", content: "Все готовые MP4 в одном месте." },
     { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary" },
   ] }),
-  component: () => <AppShell>{() => <Library />}</AppShell>,
+  component: () => <AppShell>{() => <Clips />}</AppShell>,
 });
 
-function Library() {
-  const done = (useJobs(true).data ?? []).filter((j) => j.status === "succeeded");
+type Filter = "all" | ClipSource;
+type Period = "24h" | "7d" | "all";
+const PERIOD_MS: Record<Period, number> = { "24h": 86_400_000, "7d": 7 * 86_400_000, all: Infinity };
+const PAGE = 24;
+
+function Clips() {
+  const { clips, loading } = useClips();
+  const [filter, setFilter] = useState<Filter>("all");
+  const [period, setPeriod] = useState<Period>("all");
+  const [channel, setChannel] = useState("");
+  const [q, setQ] = useState("");
+  const [shown, setShown] = useState(PAGE);
+
+  const channels = useMemo(() => [...new Set(clips.map((c) => c.channel).filter(Boolean) as string[])].sort(), [clips]);
+  const count = (f: Filter) => (f === "all" ? clips.length : clips.filter((c) => c.source === f).length);
+  const list = useMemo(() => {
+    const now = Date.now(); const needle = q.trim().toLowerCase();
+    return clips.filter((c) => (filter === "all" || c.source === filter)
+      && (!channel || c.channel === channel)
+      && now - Date.parse(c.at) <= PERIOD_MS[period]
+      && (!needle || `${c.title} ${c.reason ?? ""} ${c.job.caption ?? ""}`.toLowerCase().includes(needle)));
+  }, [clips, filter, channel, period, q]);
+
   return (
-    <div className="space-y-4">
-      <h1 className="text-base font-bold">Библиотека</h1>
-      {!done.length && <p className="text-sm text-muted-foreground">Готовых роликов пока нет.</p>}
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4">{done.map((j) => <Card key={j.id} job={j} />)}</div>
-    </div>
-  );
-}
-function Card({ job }: { job: Job }) {
-  const url = useOutputUrl(job.id, false);
-  const dl = useServerFn(getOutputUrl);
-  return (
-    <div className="panel overflow-hidden">
-      <div className="aspect-[9/16] bg-sidebar">{url && <video src={url} controls playsInline preload="metadata" className="h-full w-full object-contain" />}</div>
-      <div className="space-y-2 p-3">
-        <div className="truncate text-sm font-medium">{(job.plan as any)?.title}</div>
-        <div className="font-mono text-[11px] text-muted-foreground">{((job.output_bytes ?? 0) / 1048576).toFixed(1)} МБ · {job.output_mime} · TikTok: не подключено</div>
-        <div className="flex gap-1.5">
-          <Button size="sm" onClick={async () => { window.location.href = (await dl({ data: { jobId: job.id, download: true } })).url; }}><Download className="h-4 w-4" /> MP4</Button>
-          <Button size="sm" variant="secondary" onClick={() => { navigator.clipboard.writeText(job.caption ?? ""); toast.success("Подпись скопирована"); }}><Copy className="h-4 w-4" /> Подпись</Button>
+    <div>
+      <PageHeader title="Клипы" description="Все готовые MP4 в одном месте: моменты из эфиров, записи из папки и собранные ролики." />
+      <div className="mb-4 flex flex-col gap-2 lg:flex-row lg:items-center">
+        <Segmented value={filter} onChange={(v) => { setFilter(v); setShown(PAGE); }} items={[
+          { key: "all", label: `Все · ${count("all")}` }, { key: "live", label: `Эфиры · ${count("live")}` },
+          { key: "folder", label: `Папка · ${count("folder")}` }, { key: "render", label: `Ролики · ${count("render")}` },
+        ]} />
+        <Segmented value={period} onChange={(v) => { setPeriod(v); setShown(PAGE); }} items={[{ key: "24h", label: "24 ч" }, { key: "7d", label: "7 дней" }, { key: "all", label: "Всё время" }]} />
+        <div className="flex flex-1 gap-2">
+          {channels.length > 1 && (
+            <select aria-label="Канал" value={channel} onChange={(e) => { setChannel(e.target.value); setShown(PAGE); }} className="h-9 rounded-md border border-input bg-background px-2 text-xs">
+              <option value="">Все каналы</option>{channels.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          )}
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Поиск по описанию и подписи" className="h-9 pl-8 text-xs" />
+          </div>
         </div>
       </div>
+
+      {loading ? <p className="text-sm text-muted-foreground">Загрузка…</p> : !list.length ? (
+        <EmptyState icon={Film} title={clips.length ? "Ничего не найдено" : "Готовых клипов пока нет"}
+          action={!clips.length && <Button asChild size="sm" variant="secondary"><Link to="/sources">Открыть эфиры</Link></Button>}>
+          {clips.length ? "Измените фильтры или запрос." : "Клипы появятся здесь, когда рекордер вырежет моменты из эфиров или закончится рендер ролика."}
+        </EmptyState>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+            {list.slice(0, shown).map((c) => <ClipCard key={c.job.id} clip={c} />)}
+          </div>
+          {list.length > shown && <div className="mt-4 text-center"><Button variant="secondary" size="sm" onClick={() => setShown((n) => n + PAGE)}>Показать ещё · осталось {list.length - shown}</Button></div>}
+        </>
+      )}
     </div>
   );
 }

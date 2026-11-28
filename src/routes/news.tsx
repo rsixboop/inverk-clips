@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { pollNewsVoice, submitNewsVoice } from "@/lib/news-voice.functions";
 import { AppShell } from "@/components/studio/AppShell";
+import { PageHeader } from "@/components/layout/Page";
 import { CATALOG, CLIPS, findAsset, findClip, isCatalogUrl, mediaUrl, pickAssets } from "@/lib/news-catalog";
 import { findGtaNews, findNewswire, scriptFromArticle } from "@/lib/news-script.functions";
 import { planTimeline } from "@/lib/news-timeline";
@@ -260,6 +261,8 @@ function News() {
 
   const upd = (i: number, p: Partial<Shot>) => { setShots((s) => s.map((x, k) => (k === i ? { ...x, ...p,...(p.text?{overlay_intents:[],overlay_cues:[]}: {}) } : x))); setApproved(false); setVoice(null);setSpeechWords([]); };
   return (
+    <div>
+    <PageHeader title="GTA VI News" description="Новостные ролики только по проверенным источникам: факты → озвучка → кадры под каждую фразу." />
     <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
       <div className="panel p-4 space-y-3">
         <h1 className="text-base font-bold">GTA VI: 30 FPS? — пилот</h1>
@@ -340,6 +343,7 @@ function News() {
         <p className="text-xs">{status}</p>
         {out && <a href={out.url} download={`gta6-30fps${voice ? "" : "-no-sound"}.${out.ext}`} className="block text-xs text-primary underline">Скачать .{out.ext}</a>}
       </div>
+    </div>
     </div>
   );
 }

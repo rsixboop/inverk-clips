@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
@@ -10,8 +10,10 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { supabase } from "@/integrations/supabase/client";
 import { addUrlSource, saveStoryFeedback, setJobBudget, createJob, getOutputUrl, jobAction, pickClip as pickClipFn, selectCandidates } from "@/lib/jobs.functions";
-import { LANGS, MODES, PERMISSIONS, stagesFor } from "@/lib/job-meta";
-import { useEvents, useJobs, useSources, type Job } from "@/hooks/use-jobs";
+import { LANGS, MODES, PERMISSIONS, stagesFor, isReady } from "@/lib/job-meta";
+import { Link } from "@tanstack/react-router";
+import { cn } from "@/lib/utils";
+import { useEvents, useSources, type Job } from "@/hooks/use-jobs";
 import { StatusBadge } from "./AppShell";
 import { useOutputUrl } from "./useOutputUrl";
 
@@ -28,12 +30,10 @@ function Seg<T extends string>({ value, onChange, items }: { value: T; onChange:
   );
 }
 
-export function Studio({ userId }: { userId: string }) {
+/** New-video form. Rendered inside the "Новый ролик" sheet on the Ролики page. */
+export function CreateForm({ userId, onCreated }: { userId: string; onCreated?: ((id: string) => void) | undefined }) {
   const qc = useQueryClient();
-  const jobs = useJobs(true).data ?? [];
   const sources = (useSources(true).data ?? []).filter((s) => s.status === "ready");
-  const [selected, setSelected] = useState<string | null>(null);
-  const job = jobs.find((j) => j.id === selected) ?? jobs[0] ?? null;
 
   const [mode, setMode] = useState<"niche" | "link" | "mixed">("niche");
   const [prompt, setPrompt] = useState("Сделай 40-секундный ролик про детали GTA V с английской озвучкой");
@@ -79,81 +79,89 @@ export function Studio({ userId }: { userId: string }) {
     setBusy("create");
     try {
       const r = await create({ data: { idempotencyKey: idemKey, mode, prompt, language, targetSeconds: seconds, audioMode, reviewBeforeRender: review, approveSources, route: mode !== "link" && storyMode ? "story" : route === "story" ? "clip" : route, nicheId: null, sourceId: storyMode && mode !== "link" ? null : sourceId, ...(storyMode && mode !== "link" ? { language: "en" as const, targetSeconds: 20, audioMode: "voiceover" as const } : {}) } });
-      setSelected(r.id); setIdemKey(crypto.randomUUID());
+      onCreated?.(r.id); setIdemKey(crypto.randomUUID());
       qc.invalidateQueries({ queryKey: ["jobs"] });
       toast.success(r.duplicate ? "Эта задача уже создана" : "Задача запущена");
     } catch (e) { toast.error((e as Error).message); }
     setBusy(null);
   }
 
+  const story = mode !== "link" && storyMode;
   return (
-    <div className="grid gap-4 xl:h-[calc(100vh-2.5rem)] xl:grid-cols-[340px_minmax(300px,1fr)_380px]">
-      {/* Controls */}
-      <section className="panel flex flex-col gap-4 overflow-y-auto p-4">
-        <h1 className="text-base font-bold">Новый ролик</h1>
-        <Seg value={mode} onChange={setMode} items={MODES} />
-        <div className="space-y-1.5">
-          <div className="label-xs">Запрос</div>
-          <Textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} className="resize-none text-sm" />
-        </div>
-        <div className="space-y-2">
-          {mode !== "link" && (
-            <div className="space-y-1.5">
-              <Seg value={storyMode ? "story" : "footage"} onChange={(v) => setStoryMode(v === "story")} items={[{ key: "footage", label: "Из футажа" }, { key: "story", label: "Сюжет (ИИ-анимация)" }] as const} />
-              {storyMode && <p className="text-[11px] text-muted-foreground">ИИ придумает 3 сюжета, выберет сильнейший, проверит план на противоречия, затем: диктор → кадры → 4 анимированных шота по 5 с → звуки → микс. Около 20 с, английская озвучка, лимит $3 на задачу (fal.ai).</p>}
+    <div className="flex h-full flex-col">
+      <div className="flex-1 space-y-5 overflow-y-auto pb-4">
+        <Field label="Откуда материал">
+          <Seg value={mode} onChange={setMode} items={MODES} />
+        </Field>
+        <Field label="Что сделать">
+          <Textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} className="resize-none text-sm" placeholder="Например: 40-секундный ролик про детали GTA V с английской озвучкой" />
+        </Field>
+        {mode !== "link" ? (
+          <Field label="Способ" hint={storyMode ? "ИИ придумает 3 сюжета, выберет сильнейший, проверит план, затем: диктор → кадры → 4 анимированных шота по 5 с → звуки → микс. Около 20 с, английская озвучка, лимит $3 на задачу (fal.ai)." : undefined}>
+            <Seg value={storyMode ? "story" : "footage"} onChange={(v) => setStoryMode(v === "story")} items={[{ key: "footage", label: "Из футажа" }, { key: "story", label: "Сюжет (ИИ-анимация)" }] as const} />
+          </Field>
+        ) : (
+          <Field label="Способ" hint={route === "clip" ? "Моменты по речи с таймкодами и доступным кадрам. Центрированное 9:16, субтитры. Оплата по использованию fal.ai / Atlas Cloud." : "Ручная сборка выбранного файла с ИИ-озвучкой и субтитрами. Нарезка по отрезкам, без анализа содержания."}>
+            <Seg value={route} onChange={setRoute} items={[{ key: "clip", label: "ИИ-нарезка" }, { key: "compose", label: "Сборка" }] as const} />
+          </Field>
+        )}
+        {!story && (
+          <Field label="Футаж" hint={mode !== "link" ? "Поиск идёт в вашей библиотеке; геймплей нужен с разрешением." : undefined}>
+            <div className="space-y-2">
+              <select value={sourceId ?? ""} onChange={(e) => setSourceId(e.target.value || null)} className="w-full rounded-md border border-input bg-background px-2 py-2 text-sm">
+                <option value="">— без футажа —</option>
+                {sources.map((s) => <option key={s.id} value={s.id}>{s.title} · {s.kind === "upload" ? "файл" : "ссылка"}</option>)}
+              </select>
+              <details className="rounded-md border border-border p-2.5">
+                <summary className="cursor-pointer text-xs text-muted-foreground">Добавить новый футаж</summary>
+                <div className="mt-2 space-y-2">
+                  <div className="text-[11px] text-muted-foreground">Права на материал</div>
+                  <Seg value={permission} onChange={setPermission} items={PERMISSIONS.filter((p) => p.key !== "unknown")} />
+                  <label className="flex cursor-pointer items-center justify-center gap-2 rounded-md border border-dashed border-border px-3 py-3 text-xs text-muted-foreground hover:border-primary hover:text-foreground">
+                    <Upload className="h-4 w-4" /> {busy === "upload" ? "Загрузка…" : "Загрузить MP4/MOV (до 200 МБ)"}
+                    <input type="file" accept="video/mp4,video/quicktime" className="hidden" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
+                  </label>
+                  <div className="flex gap-2">
+                    <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/video.mp4" className="text-xs" />
+                    <Button size="sm" variant="secondary" disabled={!url || busy === "url"} onClick={attachUrl}><Link2 className="h-4 w-4" /> Добавить</Button>
+                  </div>
+                </div>
+              </details>
             </div>
-          )}
-          {mode === "link" && (
-            <div className="space-y-1.5">
-              <Seg value={route} onChange={setRoute} items={[{ key: "clip", label: "ИИ-нарезка" }, { key: "compose", label: "Сборка" }] as const} />
-              <p className="text-[11px] text-muted-foreground">{route === "clip" ? "Моменты по речи с таймкодами и доступным кадрам. Центрированное 9:16, субтитры. Оплата по использованию fal.ai / Atlas Cloud." : "Ручная сборка выбранного файла с ИИ-озвучкой и субтитрами. Нарезка по отрезкам, без анализа содержания."}</p>
-            </div>
-          )}
-          <div className="label-xs">Футаж {mode !== "link" && <span className="normal-case tracking-normal">— поиск в вашей библиотеке; геймплей нужен с разрешением</span>}</div>
-          <Seg value={permission} onChange={setPermission} items={PERMISSIONS.filter((p) => p.key !== "unknown")} />
-          <label className="flex cursor-pointer items-center justify-center gap-2 rounded-md border border-dashed border-border px-3 py-3 text-xs text-muted-foreground hover:border-primary hover:text-foreground">
-            <Upload className="h-4 w-4" /> {busy === "upload" ? "Загрузка…" : "Загрузить MP4/MOV (до 200 МБ)"}
-            <input type="file" accept="video/mp4,video/quicktime" className="hidden" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
-          </label>
-          <div className="flex gap-2">
-            <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/video.mp4, YouTube, Twitch" className="text-xs" />
-            <Button size="sm" variant="secondary" disabled={!url || busy === "url"} onClick={attachUrl}><Link2 className="h-4 w-4" /></Button>
+          </Field>
+        )}
+        {!story && (
+          <div className="grid gap-5 sm:grid-cols-2">
+            <Field label="Язык"><Seg value={language} onChange={setLanguage} items={LANGS} /></Field>
+            <Field label="Звук"><Seg value={audioMode} onChange={setAudioMode} items={[{ key: "voiceover", label: "ИИ-озвучка" }, { key: "original", label: "Оригинал" }] as const} /></Field>
           </div>
-          <select value={sourceId ?? ""} onChange={(e) => setSourceId(e.target.value || null)} className="w-full rounded-md border border-input bg-muted px-2 py-2 text-xs">
-            <option value="">— без футажа —</option>
-            {sources.map((s) => <option key={s.id} value={s.id}>{s.title} · {s.kind === "upload" ? "файл" : "ссылка"}</option>)}
-          </select>
+        )}
+        {!story && (
+          <div className="space-y-2">
+            <div className="flex justify-between"><span className="label-xs">Длительность</span><span className="font-mono text-xs text-primary">{seconds} с</span></div>
+            <Slider min={15} max={90} step={5} value={[seconds]} onValueChange={(v) => setSeconds(v[0] ?? 40)} />
+          </div>
+        )}
+        <div className="space-y-2 rounded-md border border-border p-3">
+          {mode !== "link" && <label className="flex items-center justify-between gap-3 text-sm"><span>Утвердить найденный футаж</span><Switch checked={approveSources} onCheckedChange={setApproveSources} /></label>}
+          <label className="flex items-center justify-between gap-3 text-sm"><span>{mode === "link" && route === "clip" ? "Проверить выбранный клип перед сохранением" : "Проверить сценарий перед рендером"}</span><Switch checked={review} onCheckedChange={setReview} /></label>
         </div>
-        <div className="space-y-1.5"><div className="label-xs">Язык контента</div><Seg value={language} onChange={setLanguage} items={LANGS} /></div>
-        <div className="space-y-1.5"><div className="label-xs">Звук</div>
-          <Seg value={audioMode} onChange={setAudioMode} items={[{ key: "voiceover", label: "ИИ-озвучка" }, { key: "original", label: "Оригинал" }] as const} /></div>
-        <div className="space-y-2">
-          <div className="flex justify-between"><span className="label-xs">Длительность</span><span className="font-mono text-xs text-primary">{seconds} с</span></div>
-          <Slider min={15} max={90} step={5} value={[seconds]} onValueChange={(v) => setSeconds(v[0] ?? 40)} />
-        </div>
-        {mode !== "link" && <label className="flex items-center justify-between text-xs"><span>Утвердить найденный футаж</span><Switch checked={approveSources} onCheckedChange={setApproveSources} /></label>}
-        <label className="flex items-center justify-between text-xs"><span>{mode === "link" && route === "clip" ? "Проверить выбранный клип перед сохранением" : "Проверить сценарий перед рендером"}</span><Switch checked={review} onCheckedChange={setReview} /></label>
-        <Button onClick={submit} disabled={busy === "create" || !prompt.trim()} className="glow mt-auto">
-          <Sparkles className="h-4 w-4" /> {busy === "create" ? "Создаю…" : "Создать ролик"}
-        </Button>
-      </section>
-
-      {/* Preview */}
-      <section className="flex flex-col items-center gap-3">
-        <Preview job={job} />
-        <RecentStrip jobs={jobs} selected={job?.id ?? null} onSelect={setSelected} />
-      </section>
-
-      {/* Details */}
-      <section className="panel overflow-y-auto p-4">{job ? <JobDetails job={job} /> : <p className="text-sm text-muted-foreground">Задач пока нет. Создайте первый ролик слева.</p>}</section>
+      </div>
+      <Button onClick={submit} disabled={busy === "create" || !prompt.trim()} className="glow w-full">
+        <Sparkles className="h-4 w-4" /> {busy === "create" ? "Создаю…" : "Создать ролик"}
+      </Button>
     </div>
   );
 }
 
-function Preview({ job }: { job: Job | null }) {
-  const url = useOutputUrl(job?.status === "succeeded" ? job.id : null, false);
+function Field({ label, hint, children }: { label: string; hint?: string | undefined; children: ReactNode }) {
+  return <div className="space-y-1.5"><div className="label-xs">{label}</div>{children}{hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}</div>;
+}
+
+export function Preview({ job, className }: { job: Job | null; className?: string | undefined }) {
+  const url = useOutputUrl(job && isReady(job.status) ? job.id : null, false);
   return (
-    <div className="relative aspect-[9/16] w-full max-w-[360px] overflow-hidden rounded-xl border border-border bg-sidebar xl:max-h-[calc(100vh-11rem)] xl:w-auto">
+    <div className={cn("relative aspect-[9/16] w-full overflow-hidden rounded-xl border border-border bg-sidebar", className)}>
       {url ? <video key={url} src={url} controls playsInline className="h-full w-full object-contain" /> : (
         <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
           {!job && <><Clapperboard className="h-8 w-8 text-muted-foreground" /><p className="text-sm text-muted-foreground">Здесь появится готовый MP4 1080×1920</p></>}
@@ -163,20 +171,6 @@ function Preview({ job }: { job: Job | null }) {
           {job && ["paused", "cancelled"].includes(job.status) && <p className="text-sm text-muted-foreground">{job.status === "paused" ? "На паузе" : "Отменено"}</p>}
         </div>
       )}
-    </div>
-  );
-}
-
-function RecentStrip({ jobs, selected, onSelect }: { jobs: Job[]; selected: string | null; onSelect: (id: string) => void }) {
-  if (!jobs.length) return null;
-  return (
-    <div className="flex w-full max-w-full gap-2 overflow-x-auto pb-1">
-      {jobs.slice(0, 12).map((j) => (
-        <button key={j.id} onClick={() => onSelect(j.id)} className={`min-w-40 rounded-md border px-2.5 py-2 text-left ${selected === j.id ? "border-primary" : "border-border"} bg-card`}>
-          <div className="truncate text-xs">{(j.plan as any)?.title ?? j.prompt}</div>
-          <div className="mt-1 flex items-center justify-between"><StatusBadge status={j.status} /><span className="font-mono text-[10px] text-muted-foreground">{new Date(j.created_at).toLocaleTimeString("ru")}</span></div>
-        </button>
-      ))}
     </div>
   );
 }
@@ -233,7 +227,7 @@ export function JobDetails({ job }: { job: Job }) {
         <StatusBadge status={job.status} />
       </div>
       <div className="flex flex-wrap gap-1.5">
-        {job.status === "succeeded" && <Button size="sm" onClick={download}><Download className="h-4 w-4" /> Скачать MP4</Button>}
+        {isReady(job.status) && <Button size="sm" onClick={download}><Download className="h-4 w-4" /> Скачать MP4</Button>}
         {job.status === "review" && <Button size="sm" onClick={() => run("approve")}><Check className="h-4 w-4" /> {job.stage === "plan" ? "Утвердить футаж" : job.stage === "finalize" ? "Сохранить клип" : "Рендерить"}</Button>}
         {active && <Button size="sm" variant="secondary" onClick={() => run("pause")}><Pause className="h-4 w-4" /> Пауза</Button>}
         {job.status === "paused" && <Button size="sm" variant="secondary" onClick={() => run("resume")}><Play className="h-4 w-4" /> Продолжить</Button>}
@@ -245,18 +239,36 @@ export function JobDetails({ job }: { job: Job }) {
       {job.workflow_version !== 2 && <p className="text-xs text-warning">История старого провайдера. Готовый файл сохранён; для новой обработки создайте задачу.</p>}
       {job.error && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs">{job.error}</div>}
 
-      <ol className="space-y-1">
-        {STAGES.map((s, i) => {
-          const done = job.status === "succeeded" || i < stageIdx;
-          const cur = i === stageIdx && job.status !== "succeeded";
-          return (
-            <li key={s.key} className="flex items-center gap-2 text-xs">
-              <span className={`h-2 w-2 rounded-full ${done ? "bg-primary" : cur ? (active ? "pulse-dot bg-info" : job.status === "failed" ? "bg-destructive" : "bg-warning") : "bg-muted"}`} />
-              <span className={done || cur ? "text-foreground" : "text-muted-foreground"}>{s.label}</span>
-            </li>
-          );
-        })}
-      </ol>
+      {(() => {
+        const finished = isReady(job.status);
+        const pct = finished ? 100 : Math.max(0, Math.round((Math.max(0, stageIdx) / Math.max(1, STAGES.length)) * 100));
+        const cur = STAGES[stageIdx]?.label ?? (finished ? "Готово" : "—");
+        return (
+          <details className="rounded-md border border-border p-3">
+            <summary className="flex cursor-pointer list-none flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium">{finished ? "Готово" : `Этап ${Math.max(1, stageIdx + 1)} из ${STAGES.length}: ${cur}`}</span>
+                <span className="text-muted-foreground">все этапы ▾</span>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                <div className={`h-full rounded-full ${job.status === "failed" ? "bg-destructive" : finished ? "bg-primary" : active ? "bg-info" : "bg-warning"}`} style={{ width: `${pct}%` }} />
+              </div>
+            </summary>
+            <ol className="mt-3 space-y-1">
+              {STAGES.map((st, i) => {
+                const done = finished || i < stageIdx;
+                const now = i === stageIdx && !finished;
+                return (
+                  <li key={st.key} className="flex items-center gap-2 text-xs">
+                    <span className={`h-2 w-2 rounded-full ${done ? "bg-primary" : now ? (active ? "pulse-dot bg-info" : job.status === "failed" ? "bg-destructive" : "bg-warning") : "bg-muted"}`} />
+                    <span className={done || now ? "text-foreground" : "text-muted-foreground"}>{st.label}</span>
+                  </li>
+                );
+              })}
+            </ol>
+          </details>
+        );
+      })()}
 
         {job.route === "story" && job.workflow_version === 2 && !["succeeded", "cancelled"].includes(job.status) && <div className="space-y-1.5 rounded-md border border-border p-2.5 text-xs">
           <div className="label-xs">Лимит расходов (USD)</div>
@@ -334,16 +346,16 @@ export function JobDetails({ job }: { job: Job }) {
           <p className="text-[11px] text-muted-foreground">Каждый факт привязан к результату веб-поиска; факты без найденного источника удалены.</p>
         </div>
       )}
-      <div className="space-y-1">
-        <div className="label-xs">Журнал</div>
+      <details className="space-y-1" open={job.status === "failed" || job.status === "blocked"}>
+        <summary className="label-xs cursor-pointer">Журнал ({events.length})</summary>
         {events.map((e) => (
           <div key={e.id} className="flex gap-2 text-[11px]">
             <span className="shrink-0 font-mono text-muted-foreground">{new Date(e.created_at).toLocaleTimeString("ru")}</span>
             <span className={e.level === "error" ? "text-destructive" : e.level === "warn" ? "text-warning" : ""}>{e.message}{e.duration_ms ? ` · ${(e.duration_ms / 1000).toFixed(1)} с` : ""}</span>
           </div>
         ))}
-      </div>
-      <div className="rounded-md border border-border p-2 text-[11px] text-muted-foreground">Публикация в TikTok: <b>не подключено</b>. Скачайте MP4 и подпись.</div>
+      </details>
+      {isReady(job.status) && <div className="rounded-md border border-border p-2.5 text-xs text-muted-foreground">Отправить в TikTok можно на странице <Link to="/control" className="text-primary underline">TikTok и VPS</Link> через Buffer.</div>}
     </div>
   );
 }

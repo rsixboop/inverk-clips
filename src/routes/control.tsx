@@ -15,10 +15,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { createVpsPairing, enqueueVpsOp, revokeVpsAgent } from "@/lib/vps.functions";
 import { TikTokPanel } from "@/components/vps/TikTokPanel";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { PageHeader } from "@/components/layout/Page";
 
 export const Route = createFileRoute("/control")({
   head: () => ({ meta: [
-    { title: "VPS — Inverk Clips" }, { name: "description", content: "Архив Reddit, сбор, рекордер, Buffer и история действий VPS." },
+    { title: "TikTok и VPS — Inverk Clips" }, { name: "description", content: "Архив Reddit, сбор, рекордер, Buffer и история действий VPS." },
     { property: "og:title", content: "VPS — Inverk Clips" }, { property: "og:description", content: "Управление VPS с телефона." },
     { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary" },
   ] }),
@@ -42,7 +43,7 @@ function Control() {
     catch (e) { toast.error((e as Error).message); }
   };
 
-  if (!agent) return <div className="mx-auto max-w-xl space-y-4"><h1 className="text-base font-bold">VPS</h1><Pairing /></div>;
+  if (!agent) return <div className="max-w-xl space-y-4"><PageHeader title="TikTok и VPS" description="Публикация в TikTok идёт через Buffer на вашем VPS. Сначала подключите VPS." /><Pairing /></div>;
   const services = Object.entries((agent.services ?? {}) as Record<string, ServiceInfo>);
   const stories = mirror.filter((r) => r.kind === "stories");
   const settings = mirror.find((r) => r.kind === "settings")?.data as { enabled: boolean; minutes: number } | undefined;
@@ -51,11 +52,11 @@ function Control() {
   const bufErr = mirror.find((r) => r.kind === "buffer:error")?.data?.error;
 
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="text-base font-bold">VPS · {agent.name}</h1><VpsBadge /></div>
+    <div className="max-w-4xl space-y-4">
+      <PageHeader title="TikTok и VPS" description={<>Публикация через Buffer, архив Reddit и службы на VPS <span className="font-mono">{agent.name}</span>.</>} actions={<VpsBadge />} />
       <p className="font-mono text-[11px] text-muted-foreground">агент {agent.agent_version || "?"} · сигнал {fmt(agent.last_seen_at)} · подтверждённое время сервера {fmt(agent.last_server_ts)} · база {(agent.info as any)?.db ? "есть" : "не найдена"} · buffer.key {(agent.info as any)?.buffer_key ? "есть" : "нет"}</p>
       {st === "stale" && <p className="text-sm text-warning">Нет сигнала больше 75 с. Команды подождут и выполнятся, когда агент вернётся.</p>}
-      <Tabs defaultValue="vps"><TabsList><TabsTrigger value="vps">VPS</TabsTrigger><TabsTrigger value="tiktok">TikTok</TabsTrigger></TabsList>
+      <Tabs defaultValue="tiktok"><TabsList><TabsTrigger value="tiktok">TikTok</TabsTrigger><TabsTrigger value="vps">VPS и архив</TabsTrigger></TabsList>
       <TabsContent value="tiktok"><TikTokPanel agentId={agent.id} version={agent.agent_version} rows={mirror} /></TabsContent>
       <TabsContent value="vps" className="space-y-4">
       <Section title="Службы и рекордер">
