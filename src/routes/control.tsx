@@ -102,7 +102,7 @@ function Control() {
         {cmds.map((c: any) => (
           <div key={c.id} className="border-b border-border py-1.5 text-xs last:border-0">
             <span className={c.status === "done" ? "text-primary" : c.status === "failed" ? "text-destructive" : "text-muted-foreground"}>{({ pending: "ждёт", sent: "выполняется", done: "готово", failed: "ошибка" } as any)[c.status] ?? c.status}</span>
-            {" · "}<span className="font-mono">{c.op}</span> {JSON.stringify(c.args) !== "{}" && <span className="break-all text-muted-foreground">{JSON.stringify(c.op === "buffer.ready_post" ? { job_id: c.args.job_id, channel_id: c.args.channel_id, mode: c.args.mode, due_at: c.args.due_at } : c.args)}</span>}
+            {" · "}<span className="font-mono">{c.op}</span> {JSON.stringify(c.args) !== "{}" && <span className="break-all text-muted-foreground">{describeArgs(c.op, c.args)}</span>}
             <span className="float-right text-muted-foreground">{fmt(c.created_at)}</span>
             {c.error && <div className="text-destructive">{c.error}</div>}
             {c.result?.existing && <div className="text-muted-foreground">уже было в архиве — дубликат не создан</div>}
@@ -116,6 +116,16 @@ function Control() {
       <RevokeBlock id={agent.id} />
     </div>
   );
+}
+
+/** Human summary of a VPS command; never shows signed video URLs or tokens. */
+function describeArgs(op: string, a: Record<string, any>): string {
+  if (op.startsWith("buffer.") && typeof a?.["text"] === "string") {
+    const mode = a["mode"] === "publish" ? "сейчас" : a["mode"] === "schedule" ? `на ${fmt(a["due_at"])}` : "черновик";
+    const text = String(a["text"]); return `«${text.length > 90 ? text.slice(0, 90) + "…" : text}» · ${mode}`;
+  }
+  const { video_url: _v, ...rest } = a ?? {};
+  return JSON.stringify(rest);
 }
 
 function Section({ title, right, children }: { title: string; right?: React.ReactNode; children: React.ReactNode }) {
