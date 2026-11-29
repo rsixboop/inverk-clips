@@ -56,7 +56,7 @@ export const BRAND_FONT = { title: "Inverk Montserrat Black", text: "Inverk Mont
 const BADGE_W: Record<string, number> = { a: 62, b: 69, c: 60, d: 69, e: 64, f: 40, g: 70, h: 69, i: 31, j: 32, k: 67, l: 31, m: 104, n: 69, o: 66, p: 69, q: 69, r: 44, s: 54, t: 44, u: 69, v: 62, w: 95, x: 61, y: 62, z: 55, "0": 68, "1": 40, "2": 59, "3": 60, "4": 70, "5": 60, "6": 64, "7": 63, "8": 66, "9": 64, ".": 28, _: 50, "/": 41, "-": 38 };
 export function badgeTextWidth(text: string, fontSize: number): number {
   // libass sizes fonts by line height: Montserrat's em renders at ~0.6–0.66 of the ASS font size.
-  return [...text.toLowerCase()].reduce((w, c) => w + (BADGE_W[c] ?? 66), 0) / 100 * fontSize * 0.6;
+  return [...text.toLowerCase()].reduce((w, c) => w + (BADGE_W[c] ?? 66), 0) / 100 * fontSize * 0.645;
 }
 
 /** ASS vector path of a rounded rectangle (w×h, radius r) with its top-left at 0,0. */
@@ -66,23 +66,34 @@ function roundRect(w: number, h: number, r: number): string {
     `b ${R(w)} ${R(h - r + k)} ${R(w - r + k)} ${R(h)} ${R(w - r)} ${R(h)}`, `l ${R(r)} ${R(h)}`, `b ${R(r - k)} ${R(h)} 0 ${R(h - r + k)} 0 ${R(h - r)}`,
     `l 0 ${R(r)}`, `b 0 ${R(r - k)} ${R(r - k)} 0 ${R(r)} 0`].join(" ");
 }
-/** Simplified Twitch glitch logo (speech bubble with a corner notch and two eyes), 30×34 at scale 1. */
-const TWITCH_BUBBLE = "m 3 0 l 30 0 l 30 19 l 22 27 l 16 27 l 11 32 l 11 27 l 3 27 l 3 0";
-const TWITCH_EYES = "m 13 6 l 17 6 l 17 16 l 13 16 m 21 6 l 25 6 l 25 16 l 21 16";
+/** Twitch "glitch" logo (official geometry, 2400×2800 units) as ASS paths in \\p3 units (¼ px), scaled to `h` px tall. */
+function glitchPaths(h: number): { outer: string; inner: string; eyes: string } {
+  const k = (h / 2800) * 4;
+  const P = (pts: number[][]) => "m " + pts.map(([x, y], i) => `${i === 1 ? "l " : ""}${Math.round(x! * k)} ${Math.round(y! * k)}`).join(" ");
+  return {
+    outer: P([[500, 0], [0, 500], [0, 2300], [600, 2300], [600, 2800], [1100, 2300], [1500, 2300], [2400, 1400], [2400, 0]]),
+    inner: P([[2200, 200], [2200, 1300], [1800, 1700], [1400, 1700], [1050, 2050], [1050, 1700], [600, 1700], [600, 200]]),
+    eyes: P([[1150, 550], [1350, 550], [1350, 1150], [1150, 1150]]) + " " + P([[1700, 550], [1900, 550], [1900, 1150], [1700, 1150]]),
+  };
+}
 
-/** Badge = rounded Twitch-purple pill with the logo and the channel address, centred at (540, y). */
+/** Badge = rounded Twitch-purple pill with the glitch logo and the channel address, centred at (540, y). Shapes use
+ *  \\p3 (¼-px precision) so curves and the logo stay smooth after TikTok's re-encode. */
 function badgeEvents(text: string, y: number, end: string, font: string): string[] {
-  const fs = 44, h = 66, padL = 22, icon = 36, gap = 12, padR = 28;
+  const fs = 54, h = 86, padL = 26, icon = 44, gap = 16, padR = 34;
   const w = Math.round(padL + icon + gap + badgeTextWidth(text, fs) + padR);
-  const x0 = Math.round(540 - w / 2), t0 = assTime(0);
+  const x0 = Math.round(540 - w / 2), t0 = assTime(0), g = glitchPaths(50), iy = y + Math.round((h - 50) / 2);
+  const q = (path: string) => path.replace(/-?\d+/g, (n) => String(Number(n) * 4)); // px → \p3 units
   return [
-    `Dialogue: 2,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0},${y})\\1c&HFF4691&\\bord0\\shad3\\4c&H000000&\\4a&H90&\\p1}${roundRect(w, h, h / 2)}{\\p0}`,
-    `Dialogue: 3,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL - 3},${y + 13})\\fscx120\\fscy120\\1c&HFFFFFF&\\bord0\\shad0\\p1}${TWITCH_BUBBLE}{\\p0}`,
-    `Dialogue: 4,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL - 3},${y + 13})\\fscx120\\fscy120\\1c&HFF4691&\\bord0\\shad0\\p1}${TWITCH_EYES}{\\p0}`,
-    `Dialogue: 4,${t0},${end},Badge,,0,0,0,,{\\an4\\fn${font}\\pos(${x0 + padL + icon + gap},${y + h / 2 + 1})}${assEscape(text)}`,
+    `Dialogue: 2,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0},${y})\\1c&HFF4691&\\3c&HC92A6E&\\bord3\\shad4\\4c&H000000&\\4a&H80&\\p3}${q(roundRect(w, h, h / 2))}{\\p0}`,
+    `Dialogue: 3,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c&HFFFFFF&\\bord0\\shad0\\p3}${g.outer}{\\p0}`,
+    `Dialogue: 4,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c&HFF4691&\\bord0\\shad0\\p3}${g.inner}{\\p0}`,
+    `Dialogue: 5,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c&HFFFFFF&\\bord0\\shad0\\p3}${g.eyes}{\\p0}`,
+    `Dialogue: 5,${t0},${end},Badge,,0,0,0,,{\\an4\\fn${font}\\fs${fs}\\pos(${x0 + padL + icon + gap},${y + h / 2 + 1})}${assEscape(text)}`,
   ];
 }
 
+/** Normalizes an AI hook into ≤2 short upper-case lines that fit 1080 px at the title size. */
 export function titleLines(raw: unknown, maxChars = 22): string[] {
   const parts = (Array.isArray(raw) ? raw : [raw]).map((x) => String(x ?? "")).join("\n")
     .replace(/[#@]\S+/g, "").replace(/[^\p{L}\p{N}\s!?.,:%+\-—"«»]/gu, "").split(/\n+/).map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
@@ -111,7 +122,7 @@ export function buildAss(words: Word[], style: CaptionStyle = DEFAULT_STYLE, cli
     c.forEach((w, i) => {
       const s = w.start; const e = i + 1 < c.length ? c[i + 1]!.start : chunkEnd;
       if (e - s < 0.04) return;
-      const text = c.map((x, k) => (k === i ? `{\\c&H00E6FF&\\fscx108\\fscy108}${assEscape(x.word)}{\\c&HFFFFFF&\\fscx100\\fscy100}` : assEscape(x.word))).join(" ");
+      const text = c.map((x, k) => (k === i ? `{\\c&H00E1FF&\\fscx108\\fscy108}${assEscape(x.word)}{\\c&HFFFFFF&\\fscx100\\fscy100}` : assEscape(x.word))).join(" ");
       ev.push(`Dialogue: 0,${assTime(s)},${assTime(e)},Cap,,0,0,0,,{\\pos(540,${style.y})}${text}`);
     });
   });
@@ -121,7 +132,10 @@ export function buildAss(words: Word[], style: CaptionStyle = DEFAULT_STYLE, cli
   // No auto-wrap (\q2); the size shrinks for long lines so each line stays on one row within ~980 px.
   const per = extras.brandFont ? 0.77 : 0.72;
   const fs = Math.max(48, Math.min(84, Math.floor(980 / (Math.max(...title.map((t) => t.length), 1) * per))));
-  if (title.length) ev.unshift(`Dialogue: 1,${assTime(0)},${end},Title,,0,0,0,,{\\q2\\fs${fs}\\pos(540,${extras.titleY ?? 630})}${title.map(assEscape).join("\\N")}`);
+  // Line 1 white, line 2 TikTok yellow; the title pops in (70% → 108% → 100%) during the first 0.35 s.
+  const pop = "\\fscx70\\fscy70\\t(0,220,\\fscx108\\fscy108)\\t(220,350,\\fscx100\\fscy100)";
+  const lines = title.map((t, i) => (i === 1 ? `{\\c&H00E1FF&}${assEscape(t)}` : assEscape(t)));
+  if (title.length) ev.unshift(`Dialogue: 1,${assTime(0)},${end},Title,,0,0,0,,{\\q2\\fs${fs}${pop}\\pos(540,${extras.titleY ?? 630})}${lines.join("\\N")}`);
   if (extras.badge) ev.unshift(...badgeEvents(extras.badge, extras.badgeY ?? 548, end, font.text));
   return [
     "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",

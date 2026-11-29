@@ -23,8 +23,9 @@ describe("hook title", () => {
   it("renders title and badge as persistent non-wrapping events", () => {
     const ass = buildAss([], undefined, 12, { title: ["А", "Б"], badge: "twitch.tv/x" });
     expect(ass).toContain("Title,,0,0,0,,{\\q2");
-    expect(ass).toMatch(/Badge,,0,0,0,,\{\\an4\\fnDejaVu Sans\\pos\(\d+,\d+\)\}twitch\.tv\/x/);
-    expect(ass).toContain("\\p1}m 33 0"); // rounded purple pill drawn as a vector shape
+    expect(ass).toMatch(/Badge,,0,0,0,,\{\\an4\\fnDejaVu Sans\\fs54\\pos\(\d+,\d+\)\}twitch\.tv\/x/);
+    expect(ass).toContain("\\p3}m "); // pill + Twitch logo as smooth ¼-px vector shapes
+    expect(ass).toContain("{\\c&H00E1FF&}Б"); // second title line in yellow
     expect(ass).toContain("0:00:12.00");
   });
 });
