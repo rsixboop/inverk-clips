@@ -4,7 +4,7 @@
 // State lives in provider_configs rows "pack:<src job id>" (no schema change); every write is a compare-and-set on
 // updated_at so the cron drain and an open tab never both advance a row, and the paid Whisper submit has a barrier.
 import { sheetPath } from "@/lib/pack-captions";
-import { buildAss, normalizeWords, boxFromVertical, validLayout, gameFocus, DEFAULT_STYLE, type Word, type PackLayout } from "@/lib/pack-captions";
+import { buildAss, titleLines, normalizeWords, boxFromVertical, validLayout, gameFocus, DEFAULT_STYLE, type Word, type PackLayout } from "@/lib/pack-captions";
 import { agentSupportsPack } from "@/lib/vps-ops";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
@@ -17,6 +17,7 @@ export type PackState = {
   layout?: (PackLayout & { fx: number; source: string }) | undefined; src_kind?: "master" | "vertical" | undefined;
   cmd_id?: string | undefined; render_since?: string | undefined; out_path?: string | undefined; out_job?: string | undefined;
   note?: string | undefined; error?: string | undefined; result?: Record<string, unknown> | undefined;
+  title?: string[] | undefined; badge?: string | undefined;
 };
 type Row = { id: string; user_id: string; provider: string; settings: PackState; updated_at: string };
 
@@ -106,7 +107,8 @@ async function step(db: Db, r: Row) {
     const layout = await resolveLayout(db, uid, job.id);
     const { data: listing } = await db.storage.from("outputs").list(job.output_path.split("/").slice(0, -1).join("/"), { search: masterPath(job.output_path).split("/").pop() });
     const src_kind = (listing ?? []).some((o) => masterPath(job.output_path!).endsWith(o.name)) ? "master" : "vertical";
-    return save(db, r, { ...s, state: "render", layout, src_kind, render_since: new Date().toISOString() });
+    const overlay = await packOverlay(db, uid, job.id, s.words ?? []);
+    return save(db, r, { ...s, state: "render", layout, src_kind, title: overlay.title, badge: overlay.badge, render_since: new Date().toISOString() });
   }
   if (s.state === "render") {
     const { data: agent } = await db.from("vps_agents").select("id,agent_version,last_seen_at,info").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle();
@@ -121,7 +123,13 @@ async function step(db: Db, r: Row) {
     const L = s.layout ?? { cam: null, game: [0, 0, 1, 1], fx: 0.5, source: "default" };
     const words = s.words ?? [];
     const captions = words.length && info.libass !== false;
-    const ass = captions ? buildAss(words, { ...DEFAULT_STYLE, y: L.cam ? 720 : 1560 }, Number(job.target_seconds) + 5) : "";
+    // Layout (1080×1920): webcam 0–700 with the channel badge and a 2-line hook title on the seam; captions in the
+    // lower game area above TikTok's bottom UI. Without a webcam: title above the square game, captions below it.
+    const extras = info.libass === false ? {} : L.cam
+      ? { title: s.title, titleY: 630, badge: s.badge, badgeY: 560 }
+      : { title: s.title, titleY: 190, badge: s.badge, badgeY: 330 };
+    const hasOverlay = Boolean((extras.title?.length ?? 0) || extras.badge);
+    const ass = captions || hasOverlay ? buildAss(captions ? words : [], { ...DEFAULT_STYLE, y: L.cam ? 1460 : 1560 }, Number(job.target_seconds) + 5, extras) : "";
     const out_path = `${uid}/packed/${job.id}.mp4`;
     const src = s.src_kind === "master" ? masterPath(job.output_path) : job.output_path;
     const { data: down } = await db.storage.from("outputs").createSignedUrl(src, 7200);
@@ -197,4 +205,28 @@ async function resolveLayout(db: Db, uid: string, jobId: string): Promise<PackLa
     }
     return { ...L, fx: gameFocus(L.cam, L.game), source: "detected" };
   } catch { return fallback; }
+}
+
+/**
+ * Overlay text for a package: a short hook title (AI, from the judge's reason + transcript; none on failure — a clip
+ * without a title is better than a wrong one) and the streamer credit badge ("twitch.tv/<login>").
+ */
+async function packOverlay(db: Db, uid: string, jobId: string, words: Word[]): Promise<{ title: string[]; badge: string | undefined }> {
+  const { data: h } = await db.from("live_highlights").select("monitor_id,reason").eq("job_id", jobId).eq("user_id", uid).limit(1).maybeSingle();
+  const { data: mon } = h?.monitor_id ? await db.from("live_monitors").select("platform,input,channel_title").eq("id", h.monitor_id).maybeSingle() : { data: null };
+  const login = mon?.platform === "twitch" ? (/twitch\.tv\/([A-Za-z0-9_]{2,40})/i.exec(String(mon.input ?? ""))?.[1] ?? mon.channel_title ?? null) : null;
+  const badge = login ? `twitch.tv/${String(login).toLowerCase()}` : undefined;
+  const transcript = words.map((w) => w.word).join(" ").slice(0, 1200);
+  const reason = String(h?.reason ?? "").replace(/^(речь|чат|событие):\s*/i, "").slice(0, 300);
+  if (!transcript && !reason) return { title: [], badge };
+  try {
+    const { aiRespond } = await import("@/lib/providers/llm.server");
+    const r = await aiRespond({
+      instructions: "You write the on-screen hook title for a TikTok clip cut from a Russian-speaking live stream. 2 short lines, max 22 characters each, Russian, punchy and concrete like a TikTok headline (e.g. \"УШЁЛ КРАСИВО\" / \"ВЫВЕЗ ВСЕ БАБКИ\"). Say what happens or the punchline; no clickbait lies, no emojis, no hashtags, no streamer name. Return strict JSON {\"line1\": string, \"line2\": string}.",
+      input: [{ role: "user", content: [{ type: "input_text", text: `Момент: ${reason || "—"}\nРечь: ${transcript || "—"}` }] }],
+    }, { task: "caption", json: true, maxTokens: 1500, userId: uid });
+    const m = /\{[\s\S]*\}/.exec(r.output_text ?? "");
+    const j = m ? JSON.parse(m[0]) as { line1?: unknown; line2?: unknown } : {};
+    return { title: titleLines([j.line1, j.line2].filter(Boolean)), badge };
+  } catch { return { title: [], badge }; }
 }
