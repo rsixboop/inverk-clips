@@ -67,7 +67,7 @@ export function Overview() {
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label="В эфире" value={`${onAir.length} / ${watched.length}`} hint="каналов под наблюдением" tone={onAir.length ? "primary" : undefined} />
         <Stat label="Клипов за 24 ч" value={clips24.length} hint={`всего ${clips.length}`} />
-        <Stat label="Моменты за 24 ч" value={hl24.length} hint={noVideo24 ? `${noVideo24} без видео` : "все с видео"} tone={noVideo24 ? "warning" : undefined} />
+        <Stat label="Моменты за 24 ч" value={hl24.length} hint={`клипов ${doneOrCut24}${lost24 ? ` · потеряно ${lost24}` : ""}${tsOnly24 ? ` · таймкоды ${tsOnly24}` : ""}`} tone={lost24 >= 5 && lost24 > doneOrCut24 * 0.25 ? "warning" : undefined} />
         <Stat label="Ролики в работе" value={running.length} hint={review.length ? `${review.length} ждут проверки` : "очередь пуста"} />
       </div>
 
