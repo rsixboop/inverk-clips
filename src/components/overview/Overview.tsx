@@ -22,14 +22,19 @@ export function Overview() {
   const jobs = useJobs(true).data ?? [];
   const agent = useVpsAgent().data;
   const hl24 = useQuery({ queryKey: ["highlights-24h"], refetchInterval: 30000, queryFn: async () =>
-    (await supabase.from("live_highlights").select("status,monitor_id").gte("created_at", new Date(Date.now() - DAY).toISOString()).limit(2000)).data ?? [] }).data ?? [];
+    (await supabase.from("live_highlights").select("status,monitor_id,detail").gte("created_at", new Date(Date.now() - DAY).toISOString()).limit(2000)).data ?? [] }).data ?? [];
   const bufErr = useQuery({ queryKey: ["buffer-error", agent?.id], enabled: !!agent, refetchInterval: 60000, queryFn: async () =>
     (await supabase.from("vps_mirror").select("data,updated_at").eq("agent_id", agent!.id).eq("kind", "buffer:error").limit(1)).data?.[0] ?? null }).data;
 
   const watched = monitors.filter((m) => !m.archived_at && m.status !== "stopped");
   const onAir = watched.filter((m) => m.observation === "live");
   const clips24 = clips.filter((c) => Date.now() - Date.parse(c.at) < DAY);
-  const noVideo24 = hl24.filter((h) => h.status === "unavailable" || h.status === "timestamp_only").length;
+  // Three different things used to be lumped together: channels without recording rights (expected), moments the
+  // recorder's checks rejected (normal filtering) and moments lost because the recording itself had a hole (a problem).
+  const lostRe = /Нет записи до|удалено из буфера|разрыв|Обрывок|ffmpeg|Command '/i;
+  const tsOnly24 = hl24.filter((h) => h.status === "timestamp_only").length;
+  const lost24 = hl24.filter((h) => h.status === "unavailable" && lostRe.test(String((h as { detail?: string | null }).detail ?? ""))).length;
+  const doneOrCut24 = hl24.filter((h) => h.status === "done").length;
   const running = jobs.filter((j) => j.status === "running" || j.status === "queued");
   const review = jobs.filter((j) => j.status === "review");
 
@@ -46,12 +51,14 @@ export function Overview() {
         out.push({ tone: "warning", text: `${m.channel_title || m.input} в эфире, но рекордер не на связи — моменты останутся без видео.`, to: "/sources", action: "Эфиры" });
     }
     for (const m of watched.filter((x) => x.status === "blocked")) out.push({ tone: "warning", text: `${m.channel_title || m.input}: ${m.status_detail ?? "наблюдение заблокировано"}`, to: "/sources", action: "Эфиры" });
-    if (noVideo24 > 0) out.push({ tone: "muted", text: `${noVideo24} моментов за сутки сохранены только таймкодом (нет записи эфира).`, to: "/sources", action: "Эфиры" });
+    if (lost24 >= 5 && lost24 > doneOrCut24 * 0.25)
+      out.push({ tone: "warning", text: `${lost24} моментов за сутки потеряно из‑за дыр в записи эфира на VPS (клипов сделано: ${doneOrCut24}).`, to: "/sources", action: "Эфиры" });
+    if (tsOnly24 > 0) out.push({ tone: "muted", text: `${tsOnly24} моментов за сутки — с каналов без записи (режим «только таймкоды»). Это нормально, пока запись для них не включена.`, to: "/sources", action: "Эфиры" });
     const failedJobs = jobs.filter((j) => j.status === "failed" && Date.now() - Date.parse(j.updated_at) < 3 * DAY);
     if (failedJobs.length) out.push({ tone: "destructive", text: `Ошибки в роликах: ${failedJobs.length} за 3 дня.`, to: "/queue", action: "Ролики" });
     if (review.length) out.push({ tone: "warning", text: `Ждут вашей проверки: ${review.length}.`, to: "/queue", action: "Проверить" });
     return out;
-  }, [agent, bufErr, onAir, watched, noVideo24, jobs, review.length]);
+  }, [agent, bufErr, onAir, watched, tsOnly24, lost24, doneOrCut24, jobs, review.length]);
 
   return (
     <div className="space-y-6">
