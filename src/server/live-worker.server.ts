@@ -10,6 +10,7 @@ export async function hashToken(t: string) {
   return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 // A highlight is claimable once its 15 s post-roll plus one 10 s segment have been written.
+const JUDGE_COOLDOWN_MS = 2 * 60_000;
 const POST_ROLL_WAIT_MS = 30_000;
 const MAX_ATTEMPTS = 3, CLAIM_MS = 15 * 60_000, MAX_BYTES = 80 * 1024 * 1024;
 
@@ -95,6 +96,16 @@ export async function handleWorker(request: Request): Promise<Response> {
   if (body.action === "speech_judge") {
     const lines = Array.isArray((body as any).lines) ? (body as any).lines.slice(0, 200).flatMap((l: any) => Number.isFinite(l?.t) && typeof l?.text === "string" ? [{ t: l.t, text: l.text.slice(0, 300) }] : []) : [];
     if (lines.length < 2) return Response.json({ keep: false, reason: "мало речи" });
+    // Cost: at most one paid judge per channel per JUDGE_COOLDOWN_MS. The recorder keeps its rolling transcript, so a
+    // moment skipped here is still offered (as its best unjudged window) on the next pass.
+    const mid = typeof (body as any).monitor_id === "string" ? String((body as any).monitor_id).slice(0, 64) : "";
+    if (mid) {
+      const key = `judge_at:${mid}`;
+      const { data: last } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", key).maybeSingle();
+      const at = Date.parse(String((last?.settings as { at?: string } | null)?.at ?? ""));
+      if (Number.isFinite(at) && Date.now() - at < JUDGE_COOLDOWN_MS) return Response.json({ keep: false, reason: "пауза между оценками (экономия)" });
+      await db.from("provider_configs").upsert({ user_id: uid, provider: key, settings: { at: new Date().toISOString() } as never, updated_at: new Date().toISOString() }, { onConflict: "user_id,provider" });
+    }
     const { judgeDialogue } = await import("@/server/live-vision.server");
     try {
       const v = await judgeDialogue(lines); const base = Date.parse(String((body as any).base_at ?? ""));
