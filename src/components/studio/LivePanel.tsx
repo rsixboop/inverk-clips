@@ -99,7 +99,7 @@ export function LivePanel({ adding, setAdding }: { adding: boolean; setAdding: (
                 {m.status === "stopped"
                   ? <Button size="sm" variant="secondary" onClick={() => act({ data: { id: m.id, action: "start" } }).then(refresh)}><Play className="h-3.5 w-3.5" /> Старт</Button>
                   : <Button size="sm" variant="secondary" onClick={() => act({ data: { id: m.id, action: "stop" } }).then(refresh)}><Square className="h-3.5 w-3.5" /> Стоп</Button>}
-                <Button size="sm" variant="ghost" title="Удалить канал" onClick={async () => { if (!confirm(`Удалить канал ${m.channel_title || m.input}?`)) return; await supabase.from("live_monitors").delete().eq("id", m.id); refresh(); }}><Trash2 className="h-3.5 w-3.5" /></Button>
+                <Button size="sm" variant="ghost" title="Удалить канал" onClick={async () => { if (!confirm(`Удалить канал ${m.channel_title || m.input}? Уже нарезанные клипы останутся.`)) return; try { await act({ data: { id: m.id, action: "archive" } }); toast.success("Канал удалён"); } catch (e) { toast.error((e as Error).message); } refresh(); }}><Trash2 className="h-3.5 w-3.5" /></Button>
                 <Button size="sm" variant="ghost" onClick={() => setOpen((o) => ({ ...o, [m.id]: !isOpen }))} aria-expanded={isOpen}>
                   <ChevronDown className={cn("h-4 w-4 transition-transform", isOpen && "rotate-180")} />
                 </Button>

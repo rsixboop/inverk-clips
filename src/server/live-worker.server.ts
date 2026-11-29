@@ -13,6 +13,7 @@ export async function hashToken(t: string) {
 }
 // A highlight is claimable once its 15 s post-roll plus one 10 s segment have been written.
 const JUDGE_COOLDOWN_MS = 2 * 60_000;
+const WIZPER_PREFIX = "wz-"; // request ids handed to the recorder carry the ASR model for polling
 const POST_ROLL_WAIT_MS = 30_000;
 const MAX_ATTEMPTS = 3, CLAIM_MS = 15 * 60_000, MAX_BYTES = 80 * 1024 * 1024;
 
@@ -124,9 +125,15 @@ export async function handleWorker(request: Request): Promise<Response> {
     try {
       if (body.action === "speech_poll") {
         if (!b.request_id || !/^[\w-]{8,80}$/.test(b.request_id)) return Response.json({ error: "bad request_id" }, { status: 400 });
-        const r = await falPoll(FAL.whisper, b.request_id);
+        const wz = b.request_id.startsWith(WIZPER_PREFIX);
+        const r = await falPoll(wz ? FAL.wizper : FAL.whisper, wz ? b.request_id.slice(WIZPER_PREFIX.length) : b.request_id);
         if (r.state !== "done") return Response.json({ state: "pending" });
-        const words = (r.result["chunks"] ?? []).flatMap((x: any) => typeof x.text === "string" && x.timestamp?.length === 2 && x.timestamp.every(Number.isFinite) ? [{ text: x.text, start: x.timestamp[0], end: x.timestamp[1] }] : []);
+        const chunks = (r.result["chunks"] ?? []) as any[];
+        const words = chunks.flatMap((x: any) => typeof x.text === "string" && x.timestamp?.length === 2 && x.timestamp.every(Number.isFinite) ? [{ text: x.text, start: x.timestamp[0], end: x.timestamp[1] }] : []);
+        if (wz && !words.length && String(r.result["text"] ?? "").trim()) {
+          // Text without timestamps is useless for clip spans: fall back to Whisper for a day.
+          await db.from("provider_configs").upsert({ user_id: uid, provider: "asr_fallback", settings: { model: "whisper", at: new Date().toISOString(), reason: "wizper chunks without timestamps" } as never, updated_at: new Date().toISOString() }, { onConflict: "user_id,provider" });
+        }
         return Response.json({ state: "done", words });
       }
       if (!b.monitor_id || !b.start_at || Number.isNaN(Date.parse(b.start_at)) || !b.audio_base64) return Response.json({ error: "bad speech chunk" }, { status: 400 });
@@ -134,13 +141,26 @@ export async function handleWorker(request: Request): Promise<Response> {
       // Whisper is the largest fal cost: none while the stream is outside the owner's categories or over the daily cap.
       const off = await offCategoryGame(db, uid, b.monitor_id);
       if (off) return Response.json({ error: `пауза: «${off}» не входит в ваши категории` });
-      const { falBudgetOk, chargeFal, WHISPER_USD_PER_CALL } = await import("@/lib/providers/llm.server");
+      const { falBudgetOk, chargeFal, WHISPER_USD_PER_CALL, WIZPER_USD_PER_CALL } = await import("@/lib/providers/llm.server");
       if (!(await falBudgetOk(uid))) return Response.json({ error: "пауза: суточный лимит трат fal исчерпан" });
       const path = `${uid}/speech/${b.monitor_id.replace(/[^\w-]/g, "")}/${Date.parse(b.start_at)}.m4a`;
       const up = await db.storage.from("outputs").upload(path, Buffer.from(b.audio_base64, "base64"), { contentType: "audio/mp4", upsert: true });
       if (up.error) return Response.json({ error: `storage: ${up.error.message}` }, { status: 500 });
       const signed = await db.storage.from("outputs").createSignedUrl(path, 3600);
       if (signed.error) return Response.json({ error: "sign failed" }, { status: 500 });
+      // Live chunks use Wizper (≈6× cheaper, same accuracy); Whisper only if Wizper misbehaved in the last 24 h.
+      const { data: fb } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "asr_fallback").maybeSingle();
+      const fbAt = Date.parse(String((fb?.settings as { at?: string } | null)?.at ?? ""));
+      const wizper = !(Number.isFinite(fbAt) && Date.now() - fbAt < 86_400_000);
+      if (wizper) {
+        try {
+          const rid = await falSubmit(FAL.wizper, { audio_url: signed.data.signedUrl, task: "transcribe", language: null, chunk_level: "segment", max_segment_len: 29, merge_chunks: true });
+          await chargeFal("whisper_live", WIZPER_USD_PER_CALL, uid).catch(() => undefined);
+          return Response.json({ request_id: WIZPER_PREFIX + rid });
+        } catch (e) { // e.g. endpoint not enabled for this fal account: use Whisper for a day, no chunk lost
+          await db.from("provider_configs").upsert({ user_id: uid, provider: "asr_fallback", settings: { model: "whisper", at: new Date().toISOString(), reason: `wizper submit: ${(e as Error).message.slice(0, 160)}` } as never, updated_at: new Date().toISOString() }, { onConflict: "user_id,provider" });
+        }
+      }
       const rid = await falSubmit(FAL.whisper, { audio_url: signed.data.signedUrl, task: "transcribe", chunk_level: "segment", diarize: false });
       await chargeFal("whisper_live", WHISPER_USD_PER_CALL, uid).catch(() => undefined);
       return Response.json({ request_id: rid });

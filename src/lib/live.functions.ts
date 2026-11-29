@@ -36,9 +36,17 @@ export const setMediaMode = createServerFn({ method: "POST" }).middleware([requi
     return { ok: true };
   });
 
-export const monitorAction = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).inputValidator((d: unknown) => z.object({ id: z.string().uuid(), action: z.enum(["start", "stop"]) }).parse(d))
+export const monitorAction = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).inputValidator((d: unknown) => z.object({ id: z.string().uuid(), action: z.enum(["start", "stop", "archive"]) }).parse(d))
   .handler(async ({ data, context }) => {
     const db = await admin();
+    // "Delete" archives: a hard delete is blocked by recorded streams and would cascade away the channel's clips history.
+    if (data.action === "archive") {
+      const { data: row, error } = await db.from("live_monitors").update({ enabled: false, status: "stopped", archived_at: new Date().toISOString(), stopped_at: new Date().toISOString(), lease: null, lease_until: null, status_detail: "Удалён пользователем" })
+        .eq("id", data.id).eq("user_id", context.userId).is("archived_at", null).select("id").maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!row) throw new Error("Канал не найден или уже удалён");
+      return { ok: true };
+    }
     const patch = data.action === "stop" ? { enabled: false, status: "stopped", stopped_at: new Date().toISOString(), lease: null, lease_until: null, status_detail: "Остановлено пользователем" }
       : { enabled: true, observation: "unknown", status: "resolving", status_detail: "Запуск…", live_chat_id: null, page_token: null, next_poll_at: new Date().toISOString(), stopped_at: null, lease: null, lease_until: null };
     const { error } = await db.from("live_monitors").update(patch).eq("id", data.id).eq("user_id", context.userId).is("archived_at", null);

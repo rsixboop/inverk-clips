@@ -131,6 +131,9 @@ export async function aiRespond(req: ResponsesLikeRequest, opts: { task: AiTask;
  * 2026-11-29: $7.82 / 2 466 requests ≈ $0.0032), so the daily cap covers ALL fal spend, not only LLM calls.
  */
 export const WHISPER_USD_PER_CALL = 0.0032;
+/** fal Wizper (Whisper v3 large, fal-optimised, same WER): ≈ $0.50 per 1000 audio minutes (Artificial Analysis,
+ *  2026-11) — the live 60 s speech chunks use it; estimated with headroom per call. */
+export const WIZPER_USD_PER_CALL = 0.0006;
 export async function chargeFal(task: AiTask, usd: number, userId?: string): Promise<void> {
   const { owner } = await getAiSettings(userId);
   if (!owner) return;

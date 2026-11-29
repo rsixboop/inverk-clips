@@ -5,7 +5,7 @@ import { parsePublicUrl } from "../url-guard";
 export const FAL = {
   // ffmpeg-api/* answers 403 "Access denied" for this account (verified 2026-11-16); kept only for the
   // legacy compose/clip routes, which the capability preflight now blocks before any paid call.
-  whisper: "fal-ai/whisper", metadata: "fal-ai/ffmpeg-api/metadata", compose: "fal-ai/ffmpeg-api/compose",
+  whisper: "fal-ai/whisper", wizper: "fal-ai/wizper", metadata: "fal-ai/ffmpeg-api/metadata", compose: "fal-ai/ffmpeg-api/compose",
   trim: "fal-ai/workflow-utilities/trim-video", scale: "fal-ai/workflow-utilities/scale-video",
   frames: "fal-ai/workflow-utilities/extract-nth-frame", captions: "fal-ai/workflow-utilities/auto-subtitle",
   tts: "fal-ai/kokoro/american-english", image: "fal-ai/nano-banana", imageEdit: "fal-ai/nano-banana/edit",
