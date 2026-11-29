@@ -20,7 +20,7 @@ export const feedList = createServerFn({ method: "POST" }).middleware([requireSu
       .in("status", ["completed", "succeeded"]).not("output_path", "is", null).is("plan->>packaged_from", null)
       .gte("created_at", since).order("created_at", { ascending: false }).limit(400);
     const ids = (jobs ?? []).map((j) => j.id);
-    const { data: hls } = ids.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,reason").in("job_id", ids) : { data: [] };
+    const { data: hls } = ids.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,reason").in("job_id", ids).eq("status", "done") : { data: [] };
     const hl = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
     const { data: mons } = await db.from("live_monitors").select("id,channel_title,input").eq("user_id", uid);
     const mon = new Map((mons ?? []).map((m) => [m.id, m.channel_title || m.input]));

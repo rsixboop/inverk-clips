@@ -1,6 +1,7 @@
 // Recorder-worker protocol: the user's own recorder (scripts/live-recorder) holds a rolling buffer of
 // streams it is authorized to record, claims due highlights, uploads a vertical MP4 to a signed URL and
 // reports completion; the server verifies the file before registering it as a finished job.
+import { isFragment, plannedSeconds } from "@/lib/clip-length";
 import { captureEligible } from "@/lib/recorder-policy";
 import { CLAIM_COLUMNS } from "@/lib/live-claim";
 import { inspectMp4 } from "@/lib/mp4-inspect";
@@ -169,7 +170,7 @@ export async function handleWorker(request: Request): Promise<Response> {
       return Response.json({ ok: true, retry });
     }
     const r = await finalizeHighlight(db, uid, h, "recorder");
-    if (!("error" in r) && (body as any).note) await db.from("live_highlights").update({ detail: String((body as any).note).slice(0, 300) }).eq("id", h.id);
+    if (!("error" in r) && !r.fragment && (body as any).note) await db.from("live_highlights").update({ detail: String((body as any).note).slice(0, 300) }).eq("id", h.id);
     if ("error" in r) return Response.json({ error: r.error }, { status: 400 });
     return Response.json({ ok: true, job_id: r.job_id });
   }
@@ -178,7 +179,7 @@ export async function handleWorker(request: Request): Promise<Response> {
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 /** Verify an uploaded highlight MP4 (real video + original audio) and register one finished job per highlight. */
-export async function finalizeHighlight(db: Db, uid: string, h: any, source: "recorder" | "tab", durationHint?: number): Promise<{ job_id?: string | undefined } | { error: string }> {
+export async function finalizeHighlight(db: Db, uid: string, h: any, source: "recorder" | "tab", durationHint?: number): Promise<{ job_id?: string | undefined; fragment?: boolean } | { error: string }> {
     const { data: file, error } = await db.storage.from("outputs").download(h.output_path!);
     if (error || !file) return { error: "upload missing" };
     if (file.size > MAX_BYTES) return { error: "file too large" };
@@ -186,12 +187,20 @@ export async function finalizeHighlight(db: Db, uid: string, h: any, source: "re
       await db.from("live_highlights").update({ status: "awaiting_media", claim: null, detail: `Неверный MP4: ${(e as Error).message}` }).eq("id", h.id);
       return { error: "invalid mp4" };
     }
+    const actualS = info.durationS || durationHint || null;
+    const windowS = (Date.parse(h.end_at) - Date.parse(h.start_at)) / 1000;
+    if (source === "recorder" && Number.isFinite(windowS) && isFragment(actualS, h.trigger, windowS)) {
+      // A few-second cut means the buffer lacked the moment (stall/reconnect): never register it as a clip.
+      await db.storage.from("outputs").remove([h.output_path, masterPath(h.output_path)]).catch(() => undefined);
+      await db.from("live_highlights").update({ status: "unavailable", claim: null, detail: `Обрывок: ${actualS!.toFixed(1)} с вместо ~${plannedSeconds(h.trigger, windowS).toFixed(0)} с — в буфере рекордера не было всего момента` }).eq("id", h.id);
+      return { fragment: true };
+    }
     const { data: mon } = await db.from("live_monitors").select("platform,channel_title,input").eq("id", h.monitor_id).single();
     // Durable dedup: one finished job per highlight (idempotency key).
     const { data: job } = await db.from("jobs").upsert({ user_id: uid, idempotency_key: `live:${h.id}`, mode: "link", route: "live", audio_mode: "original", status: "completed", stage: "done",
       prompt: `Live highlight · ${mon?.channel_title ?? mon?.input} · ${new Date(h.peak_at).toISOString()}`, target_seconds: Math.min(90, Math.max(10, Math.round(info.durationS || durationHint || 30))),
       output_path: h.output_path, output_mime: "video/mp4", output_bytes: file.size, finished_at: new Date().toISOString(), workflow_version: 2,
-      plan: { title: `Хайлайт эфира · ${mon?.channel_title ?? mon?.input}`, live: { highlight_id: h.id, platform: mon?.platform, peak_at: h.peak_at, score: h.score, source } } }, { onConflict: "user_id,idempotency_key" }).select("id").single();
+      plan: { title: `Хайлайт эфира · ${mon?.channel_title ?? mon?.input}`, live: { highlight_id: h.id, platform: mon?.platform, peak_at: h.peak_at, score: h.score, source, duration_s: actualS } } }, { onConflict: "user_id,idempotency_key" }).select("id").single();
     if (!job) return { error: "job registration failed" };
     const { enqueueClipAnalysis } = await import("./clip-analysis.server");
     await enqueueClipAnalysis(db, uid, job.id, h.output_path);

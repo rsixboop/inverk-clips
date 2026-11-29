@@ -99,7 +99,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   // Packed pool with its source highlight (monitor + ranking signals).
   const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at,output_path").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
   const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
-  const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds) : { data: [] };
+  const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds).eq("status", "done") : { data: [] }; // "unavailable" = fragment or withdrawn
   const hlBy = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
   const { getRatings } = await import("./ratings.server");
   const ratings = await getRatings(db, uid, srcIds);
