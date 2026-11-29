@@ -37,6 +37,7 @@ export const VPS_OPS = {
     src_url: z.string().max(3000).regex(/^https:\/\/\S+$/), upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/),
     src_kind: z.enum(["vertical", "master"]), cam: z.array(z.number().min(0).max(1)).length(4).nullable(),
     game: z.array(z.number().min(0).max(1)).length(4), game_fx: z.number().min(0).max(1), ass: z.string().max(400_000),
+    sheet_upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/).optional(), // agent 1.7+: frame contact sheet for the safety check
   }).strict(),
 } as const;
 export type VpsOp = keyof typeof VPS_OPS;

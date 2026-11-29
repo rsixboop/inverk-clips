@@ -11,7 +11,7 @@ type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmi
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
 
 export const LEDGER = "autopost:";
-const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000;
+const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000, MAX_SAFETY_CHECKS = 4;
 export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed"; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
 
 export async function getAutopost(uid: string): Promise<AutopostSettings> {
@@ -97,7 +97,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   const takenSlots = new Set(ledger.filter((l) => l.state !== "failed" && l.due_at).map((l) => `${l.account}|${l.due_at}`));
 
   // Packed pool with its source highlight (monitor + ranking signals).
-  const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
+  const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at,output_path").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
   const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
   const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds) : { data: [] };
   const hlBy = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
@@ -105,9 +105,24 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
     if (!h || usedJobs.has(j.id) || usedJobs.has(src)) return [];
     const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
-    return [{ job_id: j.id, src, category, monitor_id: h.monitor_id as string, rank: rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), reason: h.reason as string | null }];
+    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank: rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), reason: h.reason as string | null }];
   }).sort((a, b) => b.rank - a.rank);
 
+  // Content safety (owner rule): a clip is posted only after a vision check found no nudity; blocked clips never return.
+  const { ensureSafe } = await import("./safety.server");
+  const unsafe = new Set<string>(); let safetyChecks = 0;
+  const safePick = async (cands: typeof pool, reservedSet: Set<string>) => {
+    for (const p of cands) {
+      if (reservedSet.has(p.job_id) || unsafe.has(p.job_id)) continue;
+      if (safetyChecks >= MAX_SAFETY_CHECKS) return null;
+      safetyChecks++;
+      const v = await ensureSafe(db, uid, { id: p.job_id, output_path: p.output_path, src: p.src });
+      if (v.verdict === "ok") return p;
+      unsafe.add(p.job_id);
+      if (v.verdict === "blocked") log.push(`клип ${p.job_id.slice(0, 8)} не опубликован: ${v.reason || "нагота"}`);
+    }
+    return null;
+  };
   const reserved = new Set<string>(); let submits = 0; const log: string[] = []; const deficits: Record<string, number> = {};
   for (const [account, rule] of Object.entries(s.accounts)) {
     if (!rule.enabled || (!rule.categories.length && !rule.monitors.length)) continue;
@@ -131,11 +146,21 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     deficits[account] = Math.max(0, free.length - mine.length);
     for (const slot of free) {
       if (submits >= MAX_SUBMITS) break;
-      const pick = mine.find((p) => !reserved.has(p.job_id)); if (!pick) break;
+      const pick = await safePick(mine, reserved); if (!pick) break;
       reserved.add(pick.job_id); submits++;
       const r = await submitOne(db, uid, agent.id, account, ch.name ?? "", rule, pick, slot);
       log.push(r);
     }
+  }
+  // Posts queued before the safety gate existed (or by hand) get the same check, so the owner can pull unsafe ones from Buffer.
+  for (const l of ledger.filter((x) => x.state === "submitted" && now.getTime() - Date.parse(x.at) < 48 * 3600_000)) {
+    if (safetyChecks >= MAX_SAFETY_CHECKS) break;
+    const { getSafety } = await import("./safety.server");
+    if (await getSafety(db, uid, l.job_id)) continue;
+    const { data: j } = await db.from("jobs").select("output_path").eq("id", l.job_id).eq("user_id", uid).maybeSingle();
+    safetyChecks++;
+    const v = await ensureSafe(db, uid, { id: l.job_id, output_path: j?.output_path ?? null, src: l.src_job ?? l.job_id });
+    if (v.verdict === "blocked") log.push(`⚠️ уже в очереди Buffer клип с наготой (${l.job_id.slice(0, 8)}): ${v.reason}`);
   }
   const packed_now = await topUpPacks(db, uid, s, deficits);
   return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");

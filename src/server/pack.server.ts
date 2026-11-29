@@ -3,6 +3,7 @@
 // word-by-word captions) → verified MP4 registered as a new finished clip (plan.packaged_from).
 // State lives in provider_configs rows "pack:<src job id>" (no schema change); every write is a compare-and-set on
 // updated_at so the cron drain and an open tab never both advance a row, and the paid Whisper submit has a barrier.
+import { sheetPath } from "@/lib/pack-captions";
 import { buildAss, normalizeWords, boxFromVertical, validLayout, gameFocus, DEFAULT_STYLE, type Word, type PackLayout } from "@/lib/pack-captions";
 import { agentSupportsPack } from "@/lib/vps-ops";
 
@@ -125,10 +126,12 @@ async function step(db: Db, r: Row) {
     const src = s.src_kind === "master" ? masterPath(job.output_path) : job.output_path;
     const { data: down } = await db.storage.from("outputs").createSignedUrl(src, 7200);
     const { data: up } = await db.storage.from("outputs").createSignedUploadUrl(out_path, { upsert: true });
+    const { data: sheetUp } = await db.storage.from("outputs").createSignedUploadUrl(sheetPath(out_path), { upsert: true });
     if (!down || !up) return save(db, r, { ...s, state: "failed", error: "Не удалось подписать ссылки хранилища" });
     const idem_key = `pack:${job.id}:${s.attempt}`;
     await db.from("vps_commands").upsert({ user_id: uid, agent_id: agent!.id, op: "pack.render", idem_key, args: {
       src_url: down.signedUrl, src_kind: s.src_kind ?? "vertical", cam: L.cam, game: L.game, game_fx: L.fx, ass, upload_url: up.signedUrl,
+      ...(sheetUp ? { sheet_upload_url: sheetUp.signedUrl } : {}), // agent 1.7+ uploads a frame contact sheet (content-safety check)
     } as never }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
     const { data: cmd } = await db.from("vps_commands").select("id").eq("user_id", uid).eq("idem_key", idem_key).single();
     return save(db, r, { ...s, state: "rendering", cmd_id: cmd?.id, out_path, render_since: new Date().toISOString(), note: captions ? undefined : (s.note ?? "без субтитров") });

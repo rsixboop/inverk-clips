@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.6"
+VERSION = "1.7"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -447,7 +447,33 @@ def pack_render(a):
             with urllib.request.urlopen(req, timeout=300) as resp: resp.read()
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"upload HTTP {e.code}: " + re.sub(r"token=[^&\s]+", "token=***", e.read()[:150].decode("utf-8", "replace"))) from None
-        return {"bytes": len(data), "src_bytes": size, "render_s": round(time.time() - t0, 1), "layout": "cam" if cam else "game", "captions": subs}
+        res = {"bytes": len(data), "src_bytes": size, "render_s": round(time.time() - t0, 1), "layout": "cam" if cam else "game", "captions": subs}
+        if str(a.get("sheet_upload_url", "")).startswith("https://"):
+            # Contact sheet for the server's content-safety check: up to 48 evenly spaced frames of the finished video.
+            try: res["sheet_bytes"] = pack_sheet(ff, t, a["sheet_upload_url"])
+            except Exception as e: res["sheet_error"] = f"{type(e).__name__}: {e}"[:200]
+        return res
+
+SHEET_COLS, SHEET_ROWS = 6, 8
+
+def pack_sheet(ff, t, url):
+    dur = 60.0
+    probe = shutil.which("ffprobe")
+    if probe:
+        try: dur = float(subprocess.run([probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "out.mp4"], cwd=t, capture_output=True, text=True, timeout=30).stdout.strip() or 60)
+        except Exception: dur = 60.0
+    n = SHEET_COLS * SHEET_ROWS
+    fps = max(n / max(dur, 1.0), 0.05)
+    vf = f"fps={fps:.4f},scale=240:427,tile={SHEET_COLS}x{SHEET_ROWS}"
+    r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-i", "out.mp4", "-vf", vf, "-frames:v", "1", "-q:v", "5", "sheet.jpg"], cwd=t, capture_output=True, timeout=300)
+    if r.returncode: raise RuntimeError("ffmpeg sheet: " + r.stderr.decode("utf-8", "replace")[-200:])
+    with open(os.path.join(t, "sheet.jpg"), "rb") as f: data = f.read()
+    req = urllib.request.Request(url, data=data, method="PUT", headers={"content-type": "image/jpeg", "x-upsert": "true", "user-agent": PACK_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp: resp.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"sheet upload HTTP {e.code}") from None
+    return len(data)
 
 def pack_worker(c, tok):
     """One render at a time in the background so heartbeats and other commands keep flowing during ffmpeg."""

@@ -110,3 +110,6 @@ export function gameFocus(cam: Box | null, game: Box): number {
   const rel = (camCx - game[0]) / Math.max(0.01, game[2]);
   return rel < 0.35 ? 1 : rel > 0.65 ? 0 : 0.5;
 }
+
+/** Contact sheet uploaded next to a packed MP4 by agent 1.7+ (48 frames, 6×8 grid) for the content-safety check. */
+export function sheetPath(outPath: string): string { return outPath.replace(/\.mp4$/, "") + ".sheet.jpg"; }

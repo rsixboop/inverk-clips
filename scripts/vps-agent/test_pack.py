@@ -47,6 +47,22 @@ class Pack(unittest.TestCase):
         for bad in ({"cam": [0.9, 0.9, 0.5, 0.5]}, {"src_url": "http://x"}, {"src_kind": "raw"}, {"game_fx": 2}):
             a = {"src_url": "https://x", "upload_url": "https://y", "src_kind": "master", "cam": None, "game": [0, 0, 1, 1], "game_fx": 0.5, "ass": "", **bad}
             with self.assertRaises(RuntimeError): A.pack_render(a)
+    def test_contact_sheet_uploaded_as_jpeg(self):
+        ups = []
+        def fake_download(url, path): shutil.copy(self.src["master"], path); return os.path.getsize(path)
+        class Resp:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s): return b"{}"
+        def fake_urlopen(req, timeout=0): ups.append((req.full_url, req.data, dict(req.header_items()))); return Resp()
+        with patch.object(A, "_download", side_effect=fake_download), patch.object(A.urllib.request, "urlopen", side_effect=fake_urlopen):
+            r = A.pack_render({"src_url": "https://x/src", "upload_url": "https://x/up", "sheet_upload_url": "https://x/sheet", "src_kind": "master", "cam": None, "game": [0, 0, 1, 1], "game_fx": 0.5, "ass": ""})
+        sheet = [u for u in ups if u[0] == "https://x/sheet"]
+        self.assertEqual(len(sheet), 1, r.get("sheet_error")); self.assertEqual(sheet[0][2].get("Content-type"), "image/jpeg")
+        self.assertTrue(sheet[0][1].startswith(b"\xff\xd8")); self.assertEqual(r["sheet_bytes"], len(sheet[0][1]))
+        p = os.path.join(self.d, "sheet.jpg"); open(p, "wb").write(sheet[0][1])
+        wh = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", p], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(wh, "1440,3416")
     def test_resent_render_is_not_queued_twice(self):
         A.pack_busy.clear()
         with A.pack_lock: A.pack_busy.add("c1")
