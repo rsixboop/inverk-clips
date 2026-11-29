@@ -4,6 +4,7 @@
 // State lives in provider_configs rows "pack:<src job id>" (no schema change); every write is a compare-and-set on
 // updated_at so the cron drain and an open tab never both advance a row, and the paid Whisper submit has a barrier.
 import { sheetPath } from "@/lib/pack-captions";
+import { sanitizeStyleConfig, styleFor, type PackStyle } from "@/lib/pack-style";
 import { buildAss, titleLines, normalizeWords, boxFromVertical, validLayout, gameFocus, DEFAULT_STYLE, type Word, type PackLayout } from "@/lib/pack-captions";
 import { agentSupportsPack } from "@/lib/vps-ops";
 
@@ -125,11 +126,8 @@ async function step(db: Db, r: Row) {
     const captions = words.length && info.libass !== false;
     // Layout (1080×1920): webcam 0–700 with the channel badge and a 2-line hook title on the seam; captions in the
     // lower game area above TikTok's bottom UI. Without a webcam: title above the square game, captions below it.
-    const extras = info.libass === false ? {} : L.cam
-      ? { title: s.title, titleY: 630, badge: s.badge, badgeY: 540, brandFont: info.fonts === true }
-      : { title: s.title, titleY: 190, badge: s.badge, badgeY: 320, brandFont: info.fonts === true };
-    const hasOverlay = Boolean((extras.title?.length ?? 0) || extras.badge);
-    const ass = captions || hasOverlay ? buildAss(captions ? words : [], { ...DEFAULT_STYLE, y: L.cam ? 1460 : 1560 }, Number(job.target_seconds) + 5, extras) : "";
+    const st = await packStyleFor(db, uid, (job.plan as { category?: { id?: string | null } | null } | null)?.category?.id ?? null);
+    const ass = info.libass === false ? "" : packAss({ words: captions ? words : [], cam: Boolean(L.cam), title: s.title, badge: s.badge, brandFont: info.fonts === true, style: st, clipEnd: Number(job.target_seconds) + 5 });
     const out_path = `${uid}/packed/${job.id}.mp4`;
     const src = s.src_kind === "master" ? masterPath(job.output_path) : job.output_path;
     const { data: down } = await db.storage.from("outputs").createSignedUrl(src, 7200);
@@ -229,4 +227,25 @@ async function packOverlay(db: Db, uid: string, jobId: string, words: Word[]): P
     const j = m ? JSON.parse(m[0]) as { line1?: unknown; line2?: unknown } : {};
     return { title: titleLines([j.line1, j.line2].filter(Boolean)), badge };
   } catch { return { title: [], badge }; }
+}
+
+/** The owner's style for a clip category (Оформление page), default look when none is saved. */
+export async function packStyleFor(db: Db, uid: string, categoryId: string | null): Promise<PackStyle> {
+  const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "pack_style").maybeSingle();
+  return styleFor(sanitizeStyleConfig(data?.settings), categoryId);
+}
+
+/**
+ * Overlay ASS for a package. Webcam layout: positions from the style. No webcam (blurred bg + square game at
+ * y 420–1500): title/badge above the square, captions below it — fixed, only colours/sizes follow the style.
+ */
+export function packAss(a: { words: Word[]; cam: boolean; title?: string[] | undefined; badge?: string | undefined; brandFont: boolean; style: PackStyle; clipEnd: number }): string {
+  const st = a.style;
+  const extras = a.cam
+    ? { title: a.title, titleY: st.title.y, badge: a.badge, badgeY: st.badge.y, brandFont: a.brandFont, style: st }
+    : { title: a.title, titleY: 190, badge: a.badge, badgeY: 320, brandFont: a.brandFont, style: st };
+  const hasOverlay = Boolean((st.title.show && a.title?.length) || (st.badge.show && a.badge));
+  const hasCaps = st.captions.show && a.words.length > 0;
+  if (!hasOverlay && !hasCaps) return "";
+  return buildAss(hasCaps ? a.words : [], { ...DEFAULT_STYLE, y: a.cam ? st.captions.y : 1560, fontSize: st.captions.size, maxWords: st.captions.maxWords }, a.clipEnd, extras);
 }

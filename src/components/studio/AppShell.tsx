@@ -1,6 +1,6 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
-import { LayoutDashboard, Film, Flame, Radio, Clapperboard, Newspaper, Send, Settings, LogOut, MoreHorizontal, type LucideIcon } from "lucide-react";
+import { LayoutDashboard, Film, Flame, Palette, Radio, Clapperboard, Newspaper, Send, Settings, LogOut, MoreHorizontal, type LucideIcon } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { supabase } from "@/integrations/supabase/client";
 import { useJobs } from "@/hooks/use-jobs";
@@ -26,6 +26,7 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
     { to: "/control", label: "TikTok и VPS", icon: Send, hint: "Buffer, VPS, архив" },
   ] },
   { title: "Система", items: [
+    { to: "/style", label: "Оформление", icon: Palette, hint: "Заголовок, плашка, субтитры роликов" },
     { to: "/settings", label: "Настройки", icon: Settings, hint: "Сервисы, рекордер, токены" },
   ] },
 ];

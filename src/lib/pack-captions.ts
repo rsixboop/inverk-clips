@@ -1,5 +1,6 @@
 // Pure: word timings → ASS subtitles for 1080×1920 packed clips (short chunks, active word highlighted).
 // Burned in on the VPS with ffmpeg/libass; kept pure so timing and escaping are unit-tested.
+import { DEFAULT_PACK_STYLE, assColor, darker, type PackStyle } from "./pack-style";
 
 export type Word = { word: string; start: number; end?: number | undefined };
 export type CaptionStyle = { y: number; fontSize: number; maxWords: number; maxChars: number };
@@ -49,6 +50,8 @@ export type AssExtras = {
   title?: string[] | undefined; titleY?: number | undefined; badge?: string | undefined; badgeY?: number | undefined;
   /** true when the VPS has the bundled Montserrat (agent 1.8 installs it); otherwise DejaVu Sans. */
   brandFont?: boolean | undefined;
+  /** Owner style (colours, sizes, toggles); positions here are overridden by titleY/badgeY when given. */
+  style?: PackStyle | undefined;
 };
 export const BRAND_FONT = { title: "Inverk Montserrat Black", text: "Inverk Montserrat ExtraBold" };
 
@@ -79,15 +82,30 @@ function glitchPaths(h: number): { outer: string; inner: string; eyes: string } 
 
 /** Badge = rounded Twitch-purple pill with the glitch logo and the channel address, centred at (540, y). Shapes use
  *  \\p3 (¼-px precision) so curves and the logo stay smooth after TikTok's re-encode. */
-function badgeEvents(text: string, y: number, end: string, font: string): string[] {
-  const fs = 54, h = 86, padL = 26, icon = 44, gap = 16, padR = 34;
+/** Badge pill geometry in 1080-px frame units — shared by the ASS render and the style builder preview. */
+export function badgeGeometry(text: string, size = 54) {
+  const k = size / 54;
+  const fs = size, h = Math.round(86 * k), padL = Math.round(26 * k), icon = Math.round(44 * k), gap = Math.round(16 * k), padR = Math.round(34 * k), logoH = Math.round(50 * k);
   const w = Math.round(padL + icon + gap + badgeTextWidth(text, fs) + padR);
-  const x0 = Math.round(540 - w / 2), t0 = assTime(0), g = glitchPaths(50), iy = y + Math.round((h - 50) / 2);
+  return { fs, h, padL, icon, gap, padR, logoH, w, x0: Math.round(540 - w / 2) };
+}
+/** libass sizes text by OS/2 win ascent+descent (Montserrat: 1562/1000 em) → CSS font-size = ASS size × this. */
+export const ASS_TO_CSS_EM = 1000 / 1562;
+/** Auto-fit title size (same rule as the render). */
+export function titleFontSize(lines: string[], max: number, brandFont: boolean): number {
+  const per = brandFont ? 0.77 : 0.72;
+  return Math.max(40, Math.min(max, Math.floor(980 / (Math.max(...lines.map((t) => t.length), 1) * per))));
+}
+
+function badgeEvents(text: string, y: number, end: string, font: string, size = 54, color = "#9146FF"): string[] {
+  const { fs, h, padL, icon, gap, logoH, w, x0 } = badgeGeometry(text, size);
+  const t0 = assTime(0), g = glitchPaths(logoH), iy = y + Math.round((h - logoH) / 2);
   const q = (path: string) => path.replace(/-?\d+/g, (n) => String(Number(n) * 4)); // px → \p3 units
+  const fill = assColor(color), rim = assColor(darker(color));
   return [
-    `Dialogue: 2,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0},${y})\\1c&HFF4691&\\3c&HC92A6E&\\bord3\\shad4\\4c&H000000&\\4a&H80&\\p3}${q(roundRect(w, h, h / 2))}{\\p0}`,
+    `Dialogue: 2,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0},${y})\\1c${fill}\\3c${rim}\\bord3\\shad4\\4c&H000000&\\4a&H80&\\p3}${q(roundRect(w, h, h / 2))}{\\p0}`,
     `Dialogue: 3,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c&HFFFFFF&\\bord0\\shad0\\p3}${g.outer}{\\p0}`,
-    `Dialogue: 4,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c&HFF4691&\\bord0\\shad0\\p3}${g.inner}{\\p0}`,
+    `Dialogue: 4,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c${fill}\\bord0\\shad0\\p3}${g.inner}{\\p0}`,
     `Dialogue: 5,${t0},${end},Shape,,0,0,0,,{\\an7\\pos(${x0 + padL},${iy})\\1c&HFFFFFF&\\bord0\\shad0\\p3}${g.eyes}{\\p0}`,
     `Dialogue: 5,${t0},${end},Badge,,0,0,0,,{\\an4\\fn${font}\\fs${fs}\\pos(${x0 + padL + icon + gap},${y + h / 2 + 1})}${assEscape(text)}`,
   ];
@@ -109,9 +127,11 @@ export function titleLines(raw: unknown, maxChars = 22): string[] {
   return lines.map((l) => l.slice(0, maxChars + 6));
 }
 
-/** One Dialogue event per word: the chunk stays on screen, the spoken word is yellow. */
+/** One Dialogue event per word: the chunk stays on screen, the spoken word is highlighted. */
 export function buildAss(words: Word[], style: CaptionStyle = DEFAULT_STYLE, clipEnd?: number, extras: AssExtras = {}): string {
-  const chunks = chunkWords(words, style);
+  const st = extras.style ?? DEFAULT_PACK_STYLE;
+  const hi = assColor(st.captions.highlight), base = assColor(st.captions.color);
+  const chunks = st.captions.show ? chunkWords(words, style) : [];
   const ev: string[] = [];
   chunks.forEach((c, ci) => {
     const nextStart = chunks[ci + 1]?.[0]?.start;
@@ -122,29 +142,28 @@ export function buildAss(words: Word[], style: CaptionStyle = DEFAULT_STYLE, cli
     c.forEach((w, i) => {
       const s = w.start; const e = i + 1 < c.length ? c[i + 1]!.start : chunkEnd;
       if (e - s < 0.04) return;
-      const text = c.map((x, k) => (k === i ? `{\\c&H00E1FF&\\fscx108\\fscy108}${assEscape(x.word)}{\\c&HFFFFFF&\\fscx100\\fscy100}` : assEscape(x.word))).join(" ");
+      const text = c.map((x, k) => (k === i ? `{\\c${hi}\\fscx108\\fscy108}${assEscape(x.word)}{\\c${base}\\fscx100\\fscy100}` : assEscape(x.word))).join(" ");
       ev.push(`Dialogue: 0,${assTime(s)},${assTime(e)},Cap,,0,0,0,,{\\pos(540,${style.y})}${text}`);
     });
   });
   const end = assTime(Math.max(1, clipEnd ?? (words.length ? (words[words.length - 1]!.end ?? words[words.length - 1]!.start) + 2 : 90)));
   const font = extras.brandFont ? BRAND_FONT : { title: "DejaVu Sans", text: "DejaVu Sans" };
-  const title = (extras.title ?? []).filter(Boolean).slice(0, 2);
+  const title = st.title.show ? (extras.title ?? []).filter(Boolean).slice(0, 2) : [];
   // No auto-wrap (\q2); the size shrinks for long lines so each line stays on one row within ~980 px.
-  const per = extras.brandFont ? 0.77 : 0.72;
-  const fs = Math.max(48, Math.min(84, Math.floor(980 / (Math.max(...title.map((t) => t.length), 1) * per))));
-  // Line 1 white, line 2 TikTok yellow; the title pops in (70% → 108% → 100%) during the first 0.35 s.
-  const pop = "\\fscx70\\fscy70\\t(0,220,\\fscx108\\fscy108)\\t(220,350,\\fscx100\\fscy100)";
-  const lines = title.map((t, i) => (i === 1 ? `{\\c&H00E1FF&}${assEscape(t)}` : assEscape(t)));
-  if (title.length) ev.unshift(`Dialogue: 1,${assTime(0)},${end},Title,,0,0,0,,{\\q2\\fs${fs}${pop}\\pos(540,${extras.titleY ?? 630})}${lines.join("\\N")}`);
-  if (extras.badge) ev.unshift(...badgeEvents(extras.badge, extras.badgeY ?? 548, end, font.text));
+  const fs = titleFontSize(title, st.title.size, Boolean(extras.brandFont));
+  // Line colours from the style; optional pop-in (70% → 108% → 100%) during the first 0.35 s.
+  const pop = st.title.pop ? "\\fscx70\\fscy70\\t(0,220,\\fscx108\\fscy108)\\t(220,350,\\fscx100\\fscy100)" : "";
+  const lines = title.map((t, i) => (i === 1 ? `{\\c${assColor(st.title.color2)}}${assEscape(t)}` : assEscape(t)));
+  if (title.length) ev.unshift(`Dialogue: 1,${assTime(0)},${end},Title,,0,0,0,,{\\q2\\fs${fs}${pop}\\pos(540,${extras.titleY ?? st.title.y})}${lines.join("\\N")}`);
+  if (extras.badge && st.badge.show) ev.unshift(...badgeEvents(extras.badge, extras.badgeY ?? st.badge.y, end, font.text, st.badge.size, st.badge.color));
   return [
     "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    // Captions: heavy white with a black outline and soft shadow; the spoken word turns yellow and grows a little.
-    `Style: Cap,${font.text},${extras.brandFont ? Math.round(style.fontSize * 1.15) : style.fontSize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H78000000,${extras.brandFont ? 0 : -1},0,0,0,100,100,0,0,1,6,3,8,60,60,0,1`,
-    // Title: Montserrat Black, white, thick black outline + drop shadow, centred on the seam (top-centre anchor, 2 lines).
-    `Style: Title,${font.title},80,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,${extras.brandFont ? 0 : -1},0,0,0,100,100,0,0,1,9,5,8,40,40,0,1`,
+    // Captions: heavy text with a black outline and soft shadow; the spoken word takes the highlight colour and grows a little.
+    `Style: Cap,${font.text},${style.fontSize},${assColor(st.captions.color).replace("&H", "&H00").replace(/&$/, "")},&H00FFFFFF,&H00000000,&H78000000,${extras.brandFont ? 0 : -1},0,0,0,100,100,0,0,1,6,3,8,60,60,0,1`,
+    // Title: heavy font, style colours, outline/shadow from the style, centred top anchor (2 lines).
+    `Style: Title,${font.title},80,${assColor(st.title.color1).replace("&H", "&H00").replace(/&$/, "")},&H00FFFFFF,&H00000000,&H64000000,${extras.brandFont ? 0 : -1},0,0,0,100,100,0,0,1,${st.title.outline},${st.title.shadow},8,40,40,0,1`,
     `Style: Badge,${font.text},36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,${extras.brandFont ? 0 : -1},0,0,0,100,100,0,0,1,0,0,4,0,0,0,1`,
     "Style: Shape,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1", "",
     "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
