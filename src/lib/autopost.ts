@@ -65,6 +65,11 @@ export function rankScore(c: RawCandidate, now = Date.now()): number {
   return base - Math.min(30, ageH * 0.5);
 }
 
+/** Owner feed rating: 👎 removes a clip (null), 👍 lifts it by 20 points — preferred, not guaranteed. */
+export function ratedRank(rank: number, rating: 1 | -1 | undefined): number | null {
+  return rating === -1 ? null : rank + (rating === 1 ? 20 : 0);
+}
+
 /** Caption: AI hook (trimmed), streamer credit, account hashtags; TikTok limit 2200, kept short for the feed. */
 export function composeCaption(hook: string, channel: string | null, hashtags: string, aiTags: string[] = []): string {
   const clean = hook.replace(/\s+/g, " ").trim().slice(0, 150);

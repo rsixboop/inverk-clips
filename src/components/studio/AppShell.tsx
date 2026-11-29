@@ -1,6 +1,6 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
-import { LayoutDashboard, Film, Radio, Clapperboard, Newspaper, Send, Settings, LogOut, MoreHorizontal, type LucideIcon } from "lucide-react";
+import { LayoutDashboard, Film, Flame, Radio, Clapperboard, Newspaper, Send, Settings, LogOut, MoreHorizontal, type LucideIcon } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { supabase } from "@/integrations/supabase/client";
 import { useJobs } from "@/hooks/use-jobs";
@@ -16,6 +16,7 @@ type NavItem = { to: To; label: string; icon: LucideIcon; hint: string };
 const GROUPS: { title: string; items: NavItem[] }[] = [
   { title: "Работа", items: [
     { to: "/", label: "Обзор", icon: LayoutDashboard, hint: "Что происходит сейчас" },
+    { to: "/feed", label: "Лента", icon: Flame, hint: "Листать клипы и ставить 👍/👎" },
     { to: "/library", label: "Клипы", icon: Film, hint: "Все готовые MP4" },
     { to: "/sources", label: "Эфиры", icon: Radio, hint: "Каналы, моменты, записи" },
     { to: "/queue", label: "Ролики", icon: Clapperboard, hint: "Создание и задачи рендера" },
@@ -30,7 +31,7 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
 ];
 const ALL = GROUPS.flatMap((g) => g.items);
 /** Mobile bottom bar: the four daily destinations; the rest live under "Ещё". */
-const MOBILE: To[] = ["/", "/library", "/sources", "/queue"];
+const MOBILE: To[] = ["/", "/feed", "/library", "/sources"];
 
 function isActive(path: string, to: string) { return to === "/" ? path === "/" : path === to || path.startsWith(to + "/"); }
 

@@ -4,7 +4,7 @@
 // - one submission per account slot; at most MAX_SUBMITS per run (Buffer requests are rate limited);
 // - submissions reuse the owner's tiktokPost path (agent re-checks the channel; ambiguous outcomes never replayed);
 // - when an account's pool is short, the best fresh raw clips of its streamers are queued for packaging (daily cap).
-import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, composeCaption, localYmd, queueAllowance, fitsAccount, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
+import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, ratedRank, composeCaption, localYmd, queueAllowance, fitsAccount, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
 import { agentSupportsQueue } from "@/lib/vps-ops";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
@@ -101,11 +101,15 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
   const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds) : { data: [] };
   const hlBy = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
+  const { getRatings } = await import("./ratings.server");
+  const ratings = await getRatings(db, uid, srcIds);
   const pool = (packed ?? []).flatMap((j) => {
     const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
     if (!h || usedJobs.has(j.id) || usedJobs.has(src)) return [];
     const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
-    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank: rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), reason: h.reason as string | null }];
+    const rank = ratedRank(rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), ratings.get(src)?.v);
+    if (rank === null) return []; // owner 👎 in the feed
+    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank, reason: h.reason as string | null }];
   }).sort((a, b) => b.rank - a.rank);
 
   // Content safety (owner rule): a clip is posted only after a vision check found no nudity; blocked clips never return.
@@ -228,8 +232,11 @@ async function topUpPacks(db: Db, uid: string, s: AutopostSettings, deficits: Re
     const ids = (raw ?? []).map((r) => r.job_id as string);
     const { data: rawJobs } = ids.length ? await db.from("jobs").select("id,plan").in("id", ids) : { data: [] };
     const catOf = new Map((rawJobs ?? []).map((j) => [j.id, ((j.plan as { category?: { id?: string | null } | null } | null)?.category?.id) ?? null]));
+    const { getRatings } = await import("./ratings.server");
+    const rated = await getRatings(db, uid, ids);
     const cands = ((raw ?? []) as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id) && fitsAccount(rule, { category: catOf.get(c.job_id) ?? null, monitor_id: c.monitor_id }))
-      .sort((a, b) => rankScore(b) - rankScore(a)).slice(0, n + 1);
+      .flatMap((c) => { const r = ratedRank(rankScore(c), rated.get(c.job_id)?.v); return r === null ? [] : [{ c, r }]; })
+      .sort((a, b) => b.r - a.r).slice(0, n + 1).map((x) => x.c);
     for (const c of cands) {
       if (done >= s.max_auto_packs_per_day) break;
       try { await requestPack(uid, c.job_id); packedSrc.add(c.job_id); done++; queued++; } catch { /* not packable (e.g. folder clip) */ }

@@ -108,7 +108,8 @@ export async function handleWorker(request: Request): Promise<Response> {
     }
     const { judgeDialogue } = await import("@/server/live-vision.server");
     try {
-      const v = await judgeDialogue(lines); const base = Date.parse(String((body as any).base_at ?? ""));
+      const taste = await (await import("@/server/ratings.server")).ownerTaste(db, uid).catch(() => "");
+      const v = await judgeDialogue(lines, taste); const base = Date.parse(String((body as any).base_at ?? ""));
       if (!v.keep || Number.isNaN(base) || typeof (body as any).monitor_id !== "string") return Response.json(v);
       return Response.json({ ...v, ...(await queueSpeechHighlight(db, uid, (body as any).monitor_id, base + v.start * 1000, base + v.end * 1000, v)) });
     } catch (e) { return Response.json({ error: `judge: ${(e as Error).message.slice(0, 160)}` }, { status: 502 }); }
