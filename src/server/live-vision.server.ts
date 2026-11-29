@@ -1,5 +1,5 @@
 // Visual game check: one real recent stream frame → vision model → stored, timestamped scene.
-import { detectSwitch, normalizeScene, SCENE_INTERVAL_MS, type Scene } from "@/lib/live-scene";
+import { detectSwitch, normalizeScene, SCENE_INTERVAL_MS, TWITCH_SCENE_INTERVAL_MS, type Scene } from "@/lib/live-scene";
 type Admin = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 export const MAX_FRAME_BYTES = 400_000;
 
@@ -16,10 +16,12 @@ export async function classifyFrame(jpegBase64: string): Promise<Scene> {
 
 /** Store a scene for a monitor; rate-limited per monitor so sampling never floods vision calls. */
 export async function recordScene(db: Admin, userId: string, monitorId: string, frameAt: Date, jpegBase64: string | null, unavailableReason?: string) {
-  const { data: mon } = await db.from("live_monitors").select("id,stats").eq("id", monitorId).eq("user_id", userId).maybeSingle();
+  const { data: mon } = await db.from("live_monitors").select("id,stats,platform").eq("id", monitorId).eq("user_id", userId).maybeSingle();
   if (!mon) return { error: "monitor not found" };
   const stats: any = mon.stats ?? {};
-  if (jpegBase64 && stats.scene_at && Date.now() - Date.parse(stats.scene_at) < SCENE_INTERVAL_MS - 5000) return { skipped: "rate" };
+  // Twitch reports the stream's game itself (free Helix poll), so the paid scene log there only tracks activity: every 5 min.
+  const every = mon.platform === "twitch" ? TWITCH_SCENE_INTERVAL_MS : SCENE_INTERVAL_MS;
+  if (jpegBase64 && stats.scene_at && Date.now() - Date.parse(stats.scene_at) < every - 5000) return { skipped: "rate" };
   let s: Scene;
   if (!jpegBase64) s = { game: null, activity: "unavailable", confidence: 0, note: unavailableReason ?? "кадр недоступен" };
   else { try { s = await classifyFrame(jpegBase64); } catch (e) { s = { game: null, activity: "unavailable", confidence: 0, note: `vision: ${(e as Error).message.slice(0, 120)}` }; } }

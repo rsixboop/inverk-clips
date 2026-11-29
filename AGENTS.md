@@ -43,6 +43,7 @@ use the editor.
 
 ## AI provider (owner decision, overrides the Lovable gateway rule above)
 - Lovable AI credits ran out (2026-11-28); all model calls (scene, event, dialogue judge, clip description, pipeline planning, news script, caption translation) go through `src/lib/providers/llm.server.ts` → fal.ai OpenRouter router (OpenAI-compatible chat completions, `FAL_KEY`). Call sites keep the old request shape and only call `aiRespond(req, { task })`.
+- Cost rules: the periodic scene log runs every 5 min on Twitch (Helix already reports the game; 60 s elsewhere); clip descriptions (high-detail frames) are skipped for live clips whose category resolved to none of the owner's categories.
 - Vision/text models and a daily USD cap live in `provider_configs` (provider `ai`, owner row); every call checks the cap first and records cost (response `usage.cost`, else OpenRouter list price). Benchmarks use rows `ai_bench:<clip>|<model>|<task>` with a hard cumulative cap (`BENCH_CAP_USD`) and a status compare-and-set claim, never the daily cap.
 
 ## GTA VI news editorial quality bar

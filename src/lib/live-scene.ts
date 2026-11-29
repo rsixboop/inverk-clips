@@ -2,7 +2,7 @@
 export type Activity = "gameplay" | "menu" | "chatting" | "unknown" | "unavailable";
 export type Scene = { game: string | null; activity: Activity; confidence: number; note?: string | undefined };
 const ACTS: Activity[] = ["gameplay", "menu", "chatting", "unknown"];
-export const MIN_CONFIDENCE = 0.6, SCENE_INTERVAL_MS = 60_000;
+export const MIN_CONFIDENCE = 0.6, SCENE_INTERVAL_MS = 60_000, TWITCH_SCENE_INTERVAL_MS = 5 * 60_000;
 
 export function normalizeScene(raw: unknown): Scene {
   const r = (raw ?? {}) as Record<string, unknown>;

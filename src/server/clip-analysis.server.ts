@@ -61,6 +61,12 @@ export async function drainClipAnalysis() {
         const words=(poll.result['chunks']??[]).flatMap((c:{text?:string;timestamp?:number[]})=>typeof c.text==="string"&&c.timestamp?.length===2&&c.timestamp.every(Number.isFinite)?[{word:c.text,start:c.timestamp[0],end:c.timestamp[1],speaker:"unknown"}]:[]);
         await save({state:"visual",words,lease:null,lease_until:null});
       } else {
+        // Cost: a description (high-detail frames) only pays off for clips that can be posted. Live clips whose game
+        // matched none of the owner's categories skip it; wait briefly for the category if it is not decided yet.
+        const {data:job}=r.job_id?await db.from("jobs").select("route,plan,created_at").eq("id",r.job_id).maybeSingle():{data:null};
+        const cat=(job?.plan as {category?:{id?:string|null;source?:string}|null}|null)?.category;
+        if(job?.route==="live"&&!cat&&Date.now()-Date.parse(job.created_at)<30*60_000){await save({next_attempt_at:new Date(Date.now()+120_000).toISOString(),lease:null,lease_until:null});return;}
+        if(job?.route==="live"&&cat&&!cat.id&&cat.source!=="none"&&cat.source!=="owner"){await save({state:"done",description:null,error:"Описание не делалось: игра клипа не входит в ваши категории (экономия ИИ)",analyzed_at:new Date().toISOString(),lease:null,lease_until:null});return;}
         await save({state:"analyzing"});
         const {describeFrames}=await import("./clip-description.server");
         const frames=z.array(media.shape.frames.element).parse(r.frames);
