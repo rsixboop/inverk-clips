@@ -8,9 +8,13 @@ type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmi
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
 
 export async function getCategories(uid: string): Promise<Category[]> {
+  return (await getCategoriesRow(uid)).items;
+}
+/** Categories plus when the owner last changed them (unmatched clips older than that are re-checked). */
+export async function getCategoriesRow(uid: string): Promise<{ items: Category[]; updated_at: string | null }> {
   const db = await admin();
-  const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "categories").maybeSingle();
-  return sanitizeCategories((data?.settings as { items?: unknown } | null)?.items);
+  const { data } = await db.from("provider_configs").select("settings,updated_at").eq("user_id", uid).eq("provider", "categories").maybeSingle();
+  return { items: sanitizeCategories((data?.settings as { items?: unknown } | null)?.items), updated_at: data?.updated_at ?? null };
 }
 export async function saveCategories(uid: string, items: Category[]) {
   const db = await admin();
@@ -18,6 +22,8 @@ export async function saveCategories(uid: string, items: Category[]) {
 }
 
 const FRAME_WAIT_MS = 20 * 60_000;
+/** Twitch's own name for talk streams (platform vocabulary, not an owner category). */
+const CHATTING_TWITCH = "Just Chatting";
 
 /** Categorize up to `limit` recent uncategorized live clips (cron). One vision call at most per clip, only when needed. */
 export async function drainCategorize(budgetMs = 15_000, onlyUser?: string, limit = 6) {
@@ -26,13 +32,35 @@ export async function drainCategorize(budgetMs = 15_000, onlyUser?: string, limi
     .gte("created_at", new Date(Date.now() - 72 * 3600_000).toISOString()).is("plan->category", null).is("plan->>packaged_from", null).order("created_at", { ascending: false }).limit(limit);
   if (onlyUser) q = q.eq("user_id", onlyUser);
   const { data: jobs } = await q;
-  const cats = new Map<string, Category[]>();
+  const cats = new Map<string, { items: Category[]; updated_at: string | null }>();
+  const catsOf = async (u: string) => { if (!cats.has(u)) cats.set(u, await getCategoriesRow(u)); return cats.get(u)!; };
+  let done = 0;
   for (const j of jobs ?? []) {
     if (Date.now() - t0 > budgetMs) break;
-    if (!cats.has(j.user_id)) cats.set(j.user_id, await getCategories(j.user_id));
-    const list = cats.get(j.user_id)!; if (!list.length) continue;
-    try { await categorizeClip(db, j.user_id, j.id, list); } catch (e) { console.error("categorize failed", (e as Error).message); }
+    const list = (await catsOf(j.user_id)).items; if (!list.length) continue;
+    try { await categorizeClip(db, j.user_id, j.id, list); done++; } catch (e) { console.error("categorize failed", (e as Error).message); }
   }
+  // Owner added/edited categories: clips that matched nothing BEFORE that change get one more look (cheap for Twitch
+  // evidence, one vision call otherwise). Their new `at` is after the change, so each clip is re-checked once per edit.
+  if (done >= limit || Date.now() - t0 > budgetMs) return;
+  let sq = db.from("jobs").select("id,user_id,plan").eq("route", "live").in("status", ["completed", "succeeded"])
+    .gte("created_at", new Date(Date.now() - 72 * 3600_000).toISOString()).not("plan->category", "is", null).is("plan->category->>id", null)
+    .is("plan->>packaged_from", null).order("created_at", { ascending: false }).limit(200);
+  if (onlyUser) sq = sq.eq("user_id", onlyUser);
+  const { data: unmatched } = await sq;
+  for (const j of unmatched ?? []) {
+    if (done >= limit || Date.now() - t0 > budgetMs) break;
+    const c = (j.plan as { category?: ClipCategory } | null)?.category;
+    const row = await catsOf(j.user_id);
+    if (!c || !needsRecheck(c, row.updated_at) || !row.items.length) continue;
+    try { await categorizeClip(db, j.user_id, j.id, row.items, true); done++; } catch (e) { console.error("recategorize failed", (e as Error).message); }
+  }
+}
+
+/** An unmatched automatic category is stale once the owner changed the category list after it was decided. */
+export function needsRecheck(c: ClipCategory, catsUpdatedAt: string | null): boolean {
+  if (c.id || c.source === "owner" || !catsUpdatedAt) return false;
+  return !c.at || Date.parse(c.at) < Date.parse(catsUpdatedAt);
 }
 
 export async function categorizeClip(db: Db, uid: string, jobId: string, cats: Category[], force = false): Promise<ClipCategory | null> {
@@ -56,6 +84,13 @@ export async function categorizeClip(db: Db, uid: string, jobId: string, cats: C
       const g = majorityGame(scenes.map((o) => ({ game: o.game, at: o.frame_at })));
       const sc = matchCategory(g, cats);
       if (sc) result = { id: sc.id, name: sc.name, game: g, confidence: 0.75, source: "scenes", at: now };
+      if (!result) {
+        // Mostly talking to chat around the peak → the owner's category for Twitch's "Just Chatting", if they have one.
+        const near = (obs ?? []).filter((o) => o.note !== TWITCH_NOTE && o.activity !== "unavailable" && Math.abs(Date.parse(o.frame_at) - Date.parse(peak)) < 4 * 60_000);
+        const chat = near.filter((o) => o.activity === "chatting").length;
+        const jc = near.length >= 2 && chat / near.length > 0.6 ? matchCategory(CHATTING_TWITCH, cats) : null;
+        if (jc) result = { id: jc.id, name: jc.name, game: CHATTING_TWITCH, confidence: 0.7, source: "scenes", at: now };
+      }
     }
   }
   if (!result) {
@@ -81,10 +116,11 @@ export async function syncPackaged(db: Db, uid: string, srcJob: string, cat: Cli
 async function visionCategory(uid: string, frames: string[], cats: Category[], at: string): Promise<ClipCategory> {
   const list = cats.map((c) => `- id "${c.id}": ${c.name}${c.aliases.length ? ` (also: ${c.aliases.join(", ")})` : ""}${c.hints ? ` — ${c.hints}` : ""}`).join("\n");
   const instructions = `Frames from one short clip of a live game stream (vertical clip; the stream picture is the band in the middle).
-Decide which of the owner's categories the GAME on screen belongs to. Categories:
+Decide which of the owner's categories the clip belongs to (usually the GAME on screen). Categories:
 ${list}
 Use the hints: models often confuse new releases with older titles of the same series, so trust distinctive visual hints over your prior knowledge.
-If the game matches none of the categories (or the screen is not gameplay), use null. Return strict JSON {"category_id": string|null, "game": string|null, "confidence": 0..1}.`;
+Some categories may describe non-gameplay content (e.g. the streamer just talking to chat); pick one only if its hints fit what is on screen.
+If nothing matches, use null. Return strict JSON {"category_id": string|null, "game": string|null, "confidence": 0..1}.`;
   try {
     const { aiRespond } = await import("@/lib/providers/llm.server");
     const r = await aiRespond({ instructions, input: [{ role: "user", content: [{ type: "input_text", text: "Which category?" }, ...frames.map((f) => ({ type: "input_image" as const, image_url: f, detail: "low" }))] }] }, { task: "category", json: true, maxTokens: 200, userId: uid });

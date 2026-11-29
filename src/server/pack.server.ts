@@ -163,14 +163,20 @@ Inside the band find:
 2. "game": the main gameplay/content area, excluding chat boxes, donation/alert widgets, the webcam inset and side panels.
 Return strict JSON {"webcam": [ymin, xmin, ymax, xmax] | null, "game": [ymin, xmin, ymax, xmax], "confidence": 0..1} with integer coordinates 0..1000 relative to the WHOLE image.`;
 
-/** Per-channel layout, detected once from a real frame and cached on the monitor for a week (stream layouts are static). */
+/** Per-channel, per-category layout, detected once from a real frame and cached on the monitor for a week. */
 async function resolveLayout(db: Db, uid: string, jobId: string): Promise<PackLayout & { fx: number; source: string }> {
   const fallback = { cam: null, game: [0, 0, 1, 1] as PackLayout["game"], fx: 0.5, source: "default" };
   const { data: h } = await db.from("live_highlights").select("monitor_id").eq("job_id", jobId).eq("user_id", uid).limit(1).maybeSingle();
   const { data: mon } = h ? await db.from("live_monitors").select("id,stats").eq("id", h.monitor_id).maybeSingle() : { data: null };
-  const stats = (mon?.stats ?? {}) as { layout?: { cam: PackLayout["cam"]; game: PackLayout["game"]; at: string } };
-  if (stats.layout && Date.now() - Date.parse(stats.layout.at) < LAYOUT_TTL_MS)
-    return { cam: stats.layout.cam, game: stats.layout.game, fx: gameFocus(stats.layout.cam, stats.layout.game), source: "channel" };
+  // A streamer's screen differs per category (full-screen camera while chatting vs webcam inset over a game),
+  // so the cached layout is per (channel, clip category).
+  const { data: jobRow } = await db.from("jobs").select("plan").eq("id", jobId).eq("user_id", uid).maybeSingle();
+  const catKey = ((jobRow?.plan as { category?: { id?: string | null } | null } | null)?.category?.id) ?? "_";
+  type Cached = { cam: PackLayout["cam"]; game: PackLayout["game"]; at: string };
+  const stats = (mon?.stats ?? {}) as { layouts?: Record<string, Cached> };
+  const hit = stats.layouts?.[catKey];
+  if (hit && Date.now() - Date.parse(hit.at) < LAYOUT_TTL_MS)
+    return { cam: hit.cam, game: hit.game, fx: gameFocus(hit.cam, hit.game), source: "channel" };
   const { data: ca } = await db.from("clip_analysis").select("frames").eq("job_id", jobId).eq("user_id", uid).not("frames", "is", null).limit(1).maybeSingle();
   const frames = (ca?.frames ?? []) as { jpeg?: string }[];
   const frame = frames[Math.floor(frames.length / 2)]?.jpeg;
@@ -180,7 +186,12 @@ async function resolveLayout(db: Db, uid: string, jobId: string): Promise<PackLa
     const r = await aiRespond({ instructions: LAYOUT_PROMPT, input: [{ role: "user", content: [{ type: "input_text", text: "Locate the webcam and game areas." }, { type: "input_image", image_url: frame, detail: "high" }] }] }, { task: "layout", json: true, maxTokens: 400, userId: uid });
     const j = JSON.parse(r.output_text) as { webcam?: unknown; game?: unknown };
     const L = validLayout(boxFromVertical(j.webcam), boxFromVertical(j.game));
-    if (mon) await db.from("live_monitors").update({ stats: { ...(mon.stats as object ?? {}), layout: { ...L, at: new Date().toISOString() } } as never }).eq("id", mon.id);
+    if (mon) {
+      // Re-read stats right before writing: the live worker updates other keys of the same column.
+      const { data: fresh } = await db.from("live_monitors").select("stats").eq("id", mon.id).maybeSingle();
+      const cur = (fresh?.stats ?? mon.stats ?? {}) as { layouts?: Record<string, Cached> };
+      await db.from("live_monitors").update({ stats: { ...cur, layouts: { ...(cur.layouts ?? {}), [catKey]: { ...L, at: new Date().toISOString() } } } as never }).eq("id", mon.id);
+    }
     return { ...L, fx: gameFocus(L.cam, L.game), source: "detected" };
   } catch { return fallback; }
 }
