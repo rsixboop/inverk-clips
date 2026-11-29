@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 type Item = { id: string; clip_id: string; model: string; task: string; status: string; output?: unknown; error?: string; cost_usd?: number; ms?: number; json_ok?: boolean };
-const TASK_LABEL: Record<string, string> = { scene: "кадр сцены", event: "событие", dialogue: "диалог", describe: "описание клипа", plan: "планирование", news: "новости", translate: "перевод", benchmark: "тест" };
+const TASK_LABEL: Record<string, string> = { scene: "кадр сцены", event: "событие", dialogue: "диалог", describe: "описание клипа", plan: "планирование", news: "новости", translate: "перевод", benchmark: "тест", layout: "раскладка", caption: "подпись", category: "игра клипа", safety: "проверка наготы", whisper_live: "распознавание речи в эфире", whisper_clip: "субтитры клипа" };
 const short = (m: string) => m.replace(/^google\//, "");
 const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 4 : 2)}`;
 

@@ -1,6 +1,7 @@
 // Recorder-worker protocol: the user's own recorder (scripts/live-recorder) holds a rolling buffer of
 // streams it is authorized to record, claims due highlights, uploads a vertical MP4 to a signed URL and
 // reports completion; the server verifies the file before registering it as a finished job.
+import { offCategoryGame } from "@/server/category-gate.server";
 import { isFragment, plannedSeconds } from "@/lib/clip-length";
 import { captureEligible } from "@/lib/recorder-policy";
 import { CLAIM_COLUMNS } from "@/lib/live-claim";
@@ -92,6 +93,8 @@ export async function handleWorker(request: Request): Promise<Response> {
     if (!b.monitor_id || !b.frame_at || Number.isNaN(Date.parse(b.frame_at))) return Response.json({ error: "bad frame" }, { status: 400 });
     const { MAX_FRAME_BYTES, recordScene } = await import("@/server/live-vision.server");
     if (b.jpeg_base64 && b.jpeg_base64.length * 0.75 > MAX_FRAME_BYTES) return Response.json({ error: "frame too large" }, { status: 413 });
+    const off = await offCategoryGame(db, uid, b.monitor_id);
+    if (off) return Response.json({ skipped: "off_category", game: off });
     return Response.json(await recordScene(db, uid, b.monitor_id, new Date(b.frame_at), b.jpeg_base64 ?? null, b.unavailable));
   }
   if (body.action === "speech_judge") {
@@ -128,16 +131,27 @@ export async function handleWorker(request: Request): Promise<Response> {
       }
       if (!b.monitor_id || !b.start_at || Number.isNaN(Date.parse(b.start_at)) || !b.audio_base64) return Response.json({ error: "bad speech chunk" }, { status: 400 });
       if (b.audio_base64.length * 0.75 > 2_000_000) return Response.json({ error: "audio too large" }, { status: 413 });
+      // Whisper is the largest fal cost: none while the stream is outside the owner's categories or over the daily cap.
+      const off = await offCategoryGame(db, uid, b.monitor_id);
+      if (off) return Response.json({ error: `пауза: «${off}» не входит в ваши категории` });
+      const { falBudgetOk, chargeFal, WHISPER_USD_PER_CALL } = await import("@/lib/providers/llm.server");
+      if (!(await falBudgetOk(uid))) return Response.json({ error: "пауза: суточный лимит трат fal исчерпан" });
       const path = `${uid}/speech/${b.monitor_id.replace(/[^\w-]/g, "")}/${Date.parse(b.start_at)}.m4a`;
       const up = await db.storage.from("outputs").upload(path, Buffer.from(b.audio_base64, "base64"), { contentType: "audio/mp4", upsert: true });
       if (up.error) return Response.json({ error: `storage: ${up.error.message}` }, { status: 500 });
       const signed = await db.storage.from("outputs").createSignedUrl(path, 3600);
       if (signed.error) return Response.json({ error: "sign failed" }, { status: 500 });
       const rid = await falSubmit(FAL.whisper, { audio_url: signed.data.signedUrl, task: "transcribe", chunk_level: "segment", diarize: false });
+      await chargeFal("whisper_live", WHISPER_USD_PER_CALL, uid).catch(() => undefined);
       return Response.json({ request_id: rid });
     } catch (e) { return Response.json({ error: `speech: ${(e as Error).message.slice(0, 160)}` }, { status: 502 }); }
   }
-  if (body.action === "event_scan") return handleEventScan(db, uid, body as any);
+  if (body.action === "event_scan") {
+    const mid = String((body as any).monitor_id ?? "");
+    const off = mid ? await offCategoryGame(db, uid, mid) : null;
+    if (off) return Response.json({ skipped: "off_category", game: off });
+    return handleEventScan(db, uid, body as any);
+  }
   if (body.action === "claim") {
     const now = new Date().toISOString();
     // A crashed worker must not hold claimed clips forever. No records are erased.
@@ -150,6 +164,9 @@ export async function handleWorker(request: Request): Promise<Response> {
     const out = [];
     for (const h of due ?? []) {
       if (h.attempts >= MAX_ATTEMPTS) { await db.from("live_highlights").update({ status: "failed", detail: "Превышено число попыток записи" }).eq("id", h.id); continue; }
+      // No vision checks, render or analysis for a moment in a game the owner does not post.
+      const off = await offCategoryGame(db, uid, h.monitor_id, new Date(h.peak_at ?? h.start_at));
+      if (off) { await db.from("live_highlights").update({ status: "unavailable", detail: `Не нарезано: «${off}» не входит в ваши категории (экономия)` }).eq("id", h.id).eq("status", "awaiting_media"); continue; }
       const claim = crypto.randomUUID(); const path = `${uid}/live/${h.id}.mp4`;
       const { data: ok } = await db.from("live_highlights").update({ status: "claimed", claim, claim_until: new Date(Date.now() + CLAIM_MS).toISOString(), attempts: h.attempts + 1, output_path: path })
         .eq("id", h.id).eq("status", "awaiting_media").select("id").maybeSingle();

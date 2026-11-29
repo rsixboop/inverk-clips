@@ -6,7 +6,7 @@ import { ProviderError, providerFetch } from "./http";
 
 export const FAL_LLM_URL = "https://fal.run/openrouter/router/openai/v1/chat/completions";
 
-export type AiTask = "scene" | "event" | "dialogue" | "describe" | "plan" | "news" | "translate" | "benchmark" | "layout" | "caption" | "category" | "safety";
+export type AiTask = "scene" | "event" | "dialogue" | "describe" | "plan" | "news" | "translate" | "benchmark" | "layout" | "caption" | "category" | "safety" | "whisper_live" | "whisper_clip";
 const VISION_TASKS: AiTask[] = ["scene", "event", "describe", "layout", "category", "safety"];
 
 /** OpenRouter list prices, USD per 1M tokens [input, output]; used only when the response carries no cost. */
@@ -124,4 +124,23 @@ export async function aiRespond(req: ResponsesLikeRequest, opts: { task: AiTask;
   }
   if (!raw) throw new ProviderError(`ИИ-анализ: пустой ответ модели ${model}`, 0, false);
   return { output_text: json ? unfence(raw) : raw, model, cost_usd: cost, input_tokens: inTok, output_tokens: outTok, ms };
+}
+
+/**
+ * fal Whisper has no usage in its response; it is charged at a measured flat rate per request (owner's fal dashboard,
+ * 2026-11-29: $7.82 / 2 466 requests ≈ $0.0032), so the daily cap covers ALL fal spend, not only LLM calls.
+ */
+export const WHISPER_USD_PER_CALL = 0.0032;
+export async function chargeFal(task: AiTask, usd: number, userId?: string): Promise<void> {
+  const { owner } = await getAiSettings(userId);
+  if (!owner) return;
+  const cur = (await getAiSettings(owner)).s;
+  const bt = { ...(cur.by_task ?? {}) }; const t = bt[task] ?? { calls: 0, usd: 0 };
+  bt[task] = { calls: t.calls + 1, usd: t.usd + usd };
+  await saveAiSettings(owner, { ...cur, spent_usd: (cur.spent_usd ?? 0) + usd, calls: (cur.calls ?? 0) + 1, by_task: bt });
+}
+/** True while today's fal spend is under the owner's daily cap. */
+export async function falBudgetOk(userId?: string): Promise<boolean> {
+  const { s } = await getAiSettings(userId);
+  return (s.spent_usd ?? 0) < s.daily_cap_usd;
 }

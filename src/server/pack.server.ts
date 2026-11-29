@@ -87,7 +87,7 @@ async function step(db: Db, r: Row) {
     if (!(await save(db, r, { ...s, state: "transcribe_submitting", whisper_at: new Date().toISOString() }))) return;
     const { data: signed } = await db.storage.from("outputs").createSignedUrl(job.output_path, 3600);
     if (!signed) return save(db, r, { ...r.settings, state: "layout", words: [], note: "без субтитров: нет ссылки на клип" });
-    const id = await falSubmit(FAL.whisper, { audio_url: signed.signedUrl, task: "transcribe", chunk_level: "word", diarize: false });
+    const id = await falSubmit(FAL.whisper, { audio_url: signed.signedUrl, task: "transcribe", chunk_level: "word", diarize: false }); await (await import("@/lib/providers/llm.server")).chargeFal("whisper_clip", (await import("@/lib/providers/llm.server")).WHISPER_USD_PER_CALL, uid).catch(() => undefined);
     return save(db, r, { ...r.settings, state: "transcribing", whisper_id: id });
   }
   if (s.state === "transcribe_submitting") {

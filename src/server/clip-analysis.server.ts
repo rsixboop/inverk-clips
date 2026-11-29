@@ -53,7 +53,7 @@ export async function drainClipAnalysis() {
         if(!falConfigured()){await save({state:"visual",error:"Speech unavailable: FAL_KEY missing",lease:null,lease_until:null});return;}
         const signed=await db.storage.from("outputs").createSignedUrl(`${r.user_id}/analysis/${r.id}.wav`,3600);if(signed.error)throw Error("Extracted audio unavailable");
         await save({state:"submitting"}); // durable pre-submit barrier
-        const id=await falSubmit(FAL.whisper,{audio_url:signed.data.signedUrl,task:"transcribe",chunk_level:"word",diarize:false});
+        const id=await falSubmit(FAL.whisper,{audio_url:signed.data.signedUrl,task:"transcribe",chunk_level:"word",diarize:false}); await (await import("@/lib/providers/llm.server")).chargeFal("whisper_clip", (await import("@/lib/providers/llm.server")).WHISPER_USD_PER_CALL, r.user_id).catch(() => undefined);
         await save({state:"transcribing",request_id:id,next_attempt_at:new Date(Date.now()+60_000).toISOString(),lease:null,lease_until:null});
       } else if(r.state==="transcribing"&&r.request_id) {
         const poll=await falPoll(FAL.whisper,r.request_id);
