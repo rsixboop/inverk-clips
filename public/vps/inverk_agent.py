@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.7"
+VERSION = "1.8"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -385,6 +385,29 @@ def ffmpeg_info():
     return {"ffmpeg": True, "libass": libass}
 FF_INFO = None
 
+# Brand fonts for package titles/captions (Montserrat, OFL), fetched once from the app into the agent's state dir and
+# passed to libass via fontsdir — no system font install or fontconfig cache needed.
+FONT_FILES = ("InverkMontserrat-Black.ttf", "InverkMontserrat-ExtraBold.ttf")
+FONT_DIR = os.path.join(STATE_DIR, "fonts")
+
+def ensure_fonts(c):
+    try:
+        os.makedirs(FONT_DIR, exist_ok=True)
+        for name in FONT_FILES:
+            p = os.path.join(FONT_DIR, name)
+            if os.path.exists(p) and os.path.getsize(p) > 50_000: continue
+            url = c["server"].rstrip("/") + "/fonts/" + name
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": PACK_UA}), timeout=60) as r: data = r.read(2_000_000)
+            if not data.startswith((b"\x00\x01\x00\x00", b"OTTO", b"true")): raise RuntimeError("not a font")
+            with open(p + ".tmp", "wb") as f: f.write(data)
+            os.replace(p + ".tmp", p)
+        return True
+    except Exception as e:
+        log("fonts:", e); return False
+
+def fonts_ready():
+    return all(os.path.exists(os.path.join(FONT_DIR, n)) for n in FONT_FILES)
+
 def _box(b):
     if b is None: return None
     if not (isinstance(b, list) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b)): raise RuntimeError("bad layout box")
@@ -399,7 +422,7 @@ def _crop(b):
 def pack_filter(src_kind, cam, game, subs, fx=0.5):
     """16:9 frame [f] → 1080x1920. src_kind 'vertical' = an old blurred-band clip: take the centered 16:9 band first."""
     pre = "crop=iw:trunc(iw*9/32)*2:0:trunc((ih-iw*9/16)/4)*2," if src_kind == "vertical" else ""
-    sub = ",subtitles=filename=pack.ass" if subs else ""
+    sub = (",subtitles=filename=pack.ass" + (f":fontsdir={FONT_DIR}" if fonts_ready() else "")) if subs else ""
     if cam:
         return (f"[0:v]{pre}setsar=1,split=2[f1][f2];"
                 f"[f1]{_crop(cam)},scale={1080}:{CAM_H}:force_original_aspect_ratio=increase,crop=1080:{CAM_H}[top];"
@@ -519,7 +542,8 @@ def main_loop():
         t0 = time.time()
         try:
             global FF_INFO
-            if FF_INFO is None: FF_INFO = ffmpeg_info()
+            if FF_INFO is None: FF_INFO = {**ffmpeg_info(), "fonts": ensure_fonts(c)}
+            elif not FF_INFO.get("fonts") and time.time() % 3600 < 35: FF_INFO["fonts"] = ensure_fonts(c)
             info = {"db": os.path.exists(c["db"]), "buffer_key": os.path.exists(c["buffer_key"]), "host": os.uname().nodename, **FF_INFO, "pack_queue": pack_q.qsize() + len(pack_busy)}
             r = call(c, {"action": "heartbeat", "version": VERSION, "last_server_ts": last_ts, "services": services(c), "info": info}, tok)
             last_ts = r.get("server_ts"); st["last_server_ts"] = last_ts; save_state(st)

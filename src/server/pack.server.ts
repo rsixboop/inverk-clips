@@ -112,7 +112,7 @@ async function step(db: Db, r: Row) {
   }
   if (s.state === "render") {
     const { data: agent } = await db.from("vps_agents").select("id,agent_version,last_seen_at,info").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle();
-    const info = (agent?.info ?? {}) as { ffmpeg?: boolean; libass?: boolean };
+    const info = (agent?.info ?? {}) as { ffmpeg?: boolean; libass?: boolean; fonts?: boolean };
     const online = agent?.last_seen_at && Date.now() - Date.parse(agent.last_seen_at) < 90_000;
     const blocker = !agent ? "нужен подключённый VPS" : !agentSupportsPack(agent.agent_version) ? "нужен агент VPS 1.5 — обновите его" : !online ? "VPS не на связи" : info.ffmpeg === false ? "на VPS нет ffmpeg: sudo apt-get install -y ffmpeg" : null;
     if (blocker) {
@@ -126,8 +126,8 @@ async function step(db: Db, r: Row) {
     // Layout (1080×1920): webcam 0–700 with the channel badge and a 2-line hook title on the seam; captions in the
     // lower game area above TikTok's bottom UI. Without a webcam: title above the square game, captions below it.
     const extras = info.libass === false ? {} : L.cam
-      ? { title: s.title, titleY: 630, badge: s.badge, badgeY: 560 }
-      : { title: s.title, titleY: 190, badge: s.badge, badgeY: 330 };
+      ? { title: s.title, titleY: 630, badge: s.badge, badgeY: 540, brandFont: info.fonts === true }
+      : { title: s.title, titleY: 190, badge: s.badge, badgeY: 320, brandFont: info.fonts === true };
     const hasOverlay = Boolean((extras.title?.length ?? 0) || extras.badge);
     const ass = captions || hasOverlay ? buildAss(captions ? words : [], { ...DEFAULT_STYLE, y: L.cam ? 1460 : 1560 }, Number(job.target_seconds) + 5, extras) : "";
     const out_path = `${uid}/packed/${job.id}.mp4`;

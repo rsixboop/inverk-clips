@@ -16,10 +16,15 @@ describe("hook title", () => {
   it("keeps the writer's two lines, upper-cased, without hashtags/emoji", () => {
     expect(titleLines(["Ушёл красиво 🔥", "вывез все бабки #gta6"])).toEqual(["УШЁЛ КРАСИВО", "ВЫВЕЗ ВСЕ БАБКИ"]);
   });
+  it("uses the bundled Montserrat only when the VPS reports it", () => {
+    expect(buildAss([], undefined, 5, { title: ["А"], brandFont: true })).toContain("Style: Title,Inverk Montserrat Black,");
+    expect(buildAss([], undefined, 5, { title: ["А"] })).toContain("Style: Title,DejaVu Sans,");
+  });
   it("renders title and badge as persistent non-wrapping events", () => {
     const ass = buildAss([], undefined, 12, { title: ["А", "Б"], badge: "twitch.tv/x" });
     expect(ass).toContain("Title,,0,0,0,,{\\q2");
-    expect(ass).toContain("Badge,,0,0,0,,{\\pos(540,560)}twitch.tv/x");
+    expect(ass).toMatch(/Badge,,0,0,0,,\{\\an4\\fnDejaVu Sans\\pos\(\d+,\d+\)\}twitch\.tv\/x/);
+    expect(ass).toContain("\\p1}m 33 0"); // rounded purple pill drawn as a vector shape
     expect(ass).toContain("0:00:12.00");
   });
 });
