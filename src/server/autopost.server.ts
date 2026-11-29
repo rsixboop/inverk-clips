@@ -11,7 +11,7 @@ type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmi
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
 
 export const LEDGER = "autopost:";
-const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000;
+const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000;
 export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed"; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
 
 export async function getAutopost(uid: string): Promise<AutopostSettings> {
@@ -74,6 +74,16 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   // Ledger: what is already posted/reserved.
   const { data: led } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", `${LEDGER}%`).limit(2000);
   let ledger = (led ?? []).map((r) => r.settings as LedgerRow);
+  // A run cut off between the ledger barrier and the Buffer command leaves "submitting" without cmd_id. Every Buffer
+  // write goes through one vps_command (idem key tiktok:<job>:<channel>:…), so after STUCK_MS: adopt that command if
+  // it exists, otherwise nothing reached Buffer and the clip/slot are freed.
+  const freed = new Set<string>();
+  for (const l of ledger.filter((x) => x.state === "submitting" && !x.cmd_id && now.getTime() - Date.parse(x.at) > STUCK_MS)) {
+    const { data: cmd } = await db.from("vps_commands").select("id").eq("user_id", uid).like("idem_key", `tiktok:${l.job_id}:${l.account}:%`).limit(1).maybeSingle();
+    if (cmd) { l.state = "submitted"; l.cmd_id = cmd.id; await db.from("provider_configs").update({ settings: l as never, updated_at: now.toISOString() }).eq("user_id", uid).eq("provider", `${LEDGER}${l.job_id}`).eq("settings->>state", "submitting"); }
+    else { await db.from("provider_configs").delete().eq("user_id", uid).eq("provider", `${LEDGER}${l.job_id}`).eq("settings->>state", "submitting"); freed.add(l.job_id); }
+  }
+  ledger = ledger.filter((l) => !freed.has(l.job_id));
   // Definite rejections (no Buffer post was created) free the clip and the slot; ambiguous outcomes stay reserved.
   const subIds = ledger.filter((l) => l.state === "submitted" && l.cmd_id).map((l) => l.cmd_id!);
   if (subIds.length) {
@@ -135,9 +145,10 @@ async function submitOne(db: Db, uid: string, agentId: string, account: string, 
   const key = `${LEDGER}${pick.job_id}`; const at = new Date().toISOString();
   const base: LedgerRow = { job_id: pick.job_id, src_job: pick.src, account, due_at: slot ? slot.toISOString() : null, mode: rule.mode, state: "submitting", at };
   // Barrier: the unique (user, provider) row makes a second run/account unable to take the same clip.
+  // Caption first (slow AI call), so the barrier→command window stays short if the Worker is cut off.
+  const caption = await makeCaption(db, uid, pick, rule.hashtags);
   const { error: dup } = await db.from("provider_configs").insert({ user_id: uid, provider: key, settings: base as never });
   if (dup) return `@${name}: клип уже занят`;
-  const caption = await makeCaption(db, uid, pick, rule.hashtags);
   await db.from("jobs").update({ caption }).eq("id", pick.job_id).eq("user_id", uid);
   try {
     const { bufferOperation } = await import("./tiktok-buffer.server");
@@ -165,7 +176,7 @@ async function makeCaption(db: Db, uid: string, pick: { src: string; monitor_id:
   const game = (mon?.stats as { last_game?: string } | null)?.last_game ?? "";
   try {
     const { aiRespond } = await import("@/lib/providers/llm.server");
-    const r = await aiRespond({ instructions: CAPTION_PROMPT, input: [{ role: "user", content: `Streamer: ${channel ?? "unknown"}\nGame/scene: ${game || "unknown"}\nWhy this moment was picked: ${pick.reason ?? "chat reaction spike"}\nVisual description: ${(ca?.description ?? "").slice(0, 1200)}\nSpeech: ${words || "unavailable"}` }] }, { task: "caption", json: true, maxTokens: 300, userId: uid });
+    const r = await aiRespond({ instructions: CAPTION_PROMPT, input: [{ role: "user", content: `Streamer: ${channel ?? "unknown"}\nGame/scene: ${game || "unknown"}\nWhy this moment was picked: ${pick.reason ?? "chat reaction spike"}\nVisual description: ${(ca?.description ?? "").slice(0, 1200)}\nSpeech: ${words || "unavailable"}` }] }, { task: "caption", json: true, maxTokens: 1500, userId: uid });
     const j = JSON.parse(r.output_text) as { hook?: string; hashtags?: unknown };
     const tags = Array.isArray(j.hashtags) ? j.hashtags.map((t) => `#${String(t).replace(/^#/, "").replace(/\s+/g, "")}`) : [];
     if (j.hook) return composeCaption(j.hook, channel, hashtags, tags);
