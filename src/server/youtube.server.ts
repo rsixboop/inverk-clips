@@ -56,6 +56,9 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
   }
   ledger = ledger.filter((l) => !gone.has(l.job_id));
   const used = new Set(ledger.flatMap((l) => [l.job_id, l.src]));
+  // A clip the owner deleted on TikTok (muted sound, rule problem) is not uploaded to YouTube either.
+  const { data: removed } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", "autopost:%").eq("settings->>state", "removed");
+  for (const r of removed ?? []) { const x = r.settings as { job_id?: string; src_job?: string }; if (x.job_id) used.add(x.job_id); if (x.src_job) used.add(x.src_job); }
 
   const off = tzOffsetMinutes(now); const today = localYmd(now);
   const local = new Date(now.getTime() + off * 60_000); const localMin = local.getUTCHours() * 60 + local.getUTCMinutes();

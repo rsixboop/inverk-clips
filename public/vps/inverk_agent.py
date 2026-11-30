@@ -9,9 +9,9 @@
 - Executes only allowlisted operations; each command id runs at most once. TikTok posting requires explicit account authorization.
 Stdlib only.
 """
-import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
+import calendar, json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.12"
+VERSION = "1.13"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -287,6 +287,37 @@ def org_query(metrics=True, follower=None):
 M_DRAFT = """mutation Draft($input: CreatePostInput!) { createPost(input: $input) {
   ... on PostActionSuccess { post { id } } ... on MutationError { message } } }"""
 
+TT_RECHECK_S = 6 * 3600
+def tiktok_gone(posts):
+    """Buffer never learns that the owner deleted a published TikTok (e.g. after TikTok muted its sound), so the
+    server would keep counting it as today's post. TikTok's public oEmbed answers 4xx for removed/private videos:
+    mark those posts `tiktok_gone` so autopost refills the plan. Checked ≤ every 6 h per post, only for posts sent in
+    the last 7 days; a run where most checks fail is treated as TikTok blocking us, not as deletions."""
+    b = load_buf(); cache = b.setdefault("tt_gone", {}); now = time.time(); fresh = []
+    for p in posts:
+        d = p["data"]; link = d.get("external_link") or ""
+        if d.get("status") != "sent" or "tiktok.com/" not in link: continue
+        try: sent = calendar.timegm(time.strptime((d.get("sent_at") or "")[:19], "%Y-%m-%dT%H:%M:%S"))
+        except Exception: continue
+        if now - sent > 7 * 86400: continue
+        e = cache.get(p["key"]) or {}
+        if e.get("gone") or now - e.get("at", 0) < TT_RECHECK_S: d["tiktok_gone"] = bool(e.get("gone")); continue
+        fresh.append((p, link))
+    results = []
+    for p, link in fresh[:40]:
+        try:
+            with urllib.request.urlopen(urllib.request.Request("https://www.tiktok.com/oembed?" + urllib.parse.urlencode({"url": link}), headers={"user-agent": "Mozilla/5.0"}), timeout=15) as r:
+                results.append((p, False if r.status == 200 else None))
+        except urllib.error.HTTPError as e: results.append((p, True if e.code in (400, 404) else None))
+        except Exception: results.append((p, None))
+    gone = [p for p, g in results if g]
+    if len(results) >= 3 and len(gone) > len(results) / 2: gone = []; results = [(p, None) for p, _ in results]  # looks like a block, not deletions
+    for p, g in results:
+        if g is None: continue
+        cache[p["key"]] = {"gone": bool(g) and p in gone, "at": now}
+        p["data"]["tiktok_gone"] = cache[p["key"]]["gone"]
+    b["tt_gone"] = dict(list(cache.items())[-500:]); save_buf(b)
+
 def mirror_buffer(c, tok):
     def fail(msg, extra=None): call(c, {"action": "mirror", "kind": "buffer:error", "rows": [{"key": "last", "data": {"error": msg[:300], **(extra or {})}}], "full": True}, tok)
     try: buffer_key(c)
@@ -338,6 +369,8 @@ def mirror_buffer(c, tok):
         rate = load_buf().get("rate") or {}
         for ch in chans: ch["data"].update({"metrics_note": metric_note, "truncated": truncated, "rate": rate, "refresh_every_s": BUFFER_REFRESH_S})
         call(c, {"action": "mirror", "kind": "buffer:channels", "rows": chans, "full": True}, tok)
+        try: tiktok_gone(posts)
+        except Exception as e: log("tiktok check:", e)
         call(c, {"action": "mirror", "kind": "buffer:posts", "rows": posts, "full": True}, tok)
         call(c, {"action": "mirror", "kind": "buffer:error", "rows": [], "full": True}, tok)
         return {"ok": True, "channels": len(chans), "posts": len(posts), "truncated": truncated, "metrics_note": metric_note, "follower_field": ff}

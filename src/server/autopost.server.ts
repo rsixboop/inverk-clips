@@ -12,7 +12,7 @@ async function admin(): Promise<Db> { return (await import("@/integrations/supab
 
 export const LEDGER = "autopost:";
 const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000, MAX_SAFETY_CHECKS = 4, MAX_REPACKS = 4;
-export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed"; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
+export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed" | "removed"; removed_at?: string | undefined; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
 
 export async function getAutopost(uid: string): Promise<AutopostSettings> {
   const db = await admin();
@@ -84,6 +84,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   // Ledger: what is already posted/reserved.
   const { data: led } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", `${LEDGER}%`).limit(2000);
   let ledger = (led ?? []).map((r) => r.settings as LedgerRow);
+  const log0: string[] = [];
   // A run cut off between the ledger barrier and the Buffer command leaves "submitting" without cmd_id. Every Buffer
   // write goes through one vps_command (idem key tiktok:<job>:<channel>:…), so after STUCK_MS: adopt that command if
   // it exists, otherwise nothing reached Buffer and the clip/slot are freed.
@@ -101,6 +102,19 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     const dead = new Set((cmds ?? []).filter((c) => !/ambiguous/i.test(c.error ?? "")).map((c) => c.id));
     for (const l of ledger.filter((x) => x.cmd_id && dead.has(x.cmd_id))) await db.from("provider_configs").delete().eq("user_id", uid).eq("provider", `${LEDGER}${l.job_id}`);
     ledger = ledger.filter((l) => !(l.cmd_id && dead.has(l.cmd_id)));
+  }
+  // Published, then deleted by the owner on TikTok (agent 1.13 marks Buffer posts `tiktok_gone` via TikTok oEmbed):
+  // the post no longer fills the day's plan, so it stops counting toward per_day and the plan is refilled with
+  // another clip. The clip itself stays used (it was muted/removed once; it is not re-posted anywhere).
+  const goneIds = (mirror ?? []).filter((m) => m.kind === "buffer:posts" && (m.data as { tiktok_gone?: boolean }).tiktok_gone).map((m) => m.row_key);
+  if (goneIds.length) {
+    const { data: gc } = await db.from("vps_commands").select("id,result").eq("user_id", uid).in("op", ["buffer.ready_post", "buffer.create_draft"]).in("result->>post_id", goneIds);
+    const goneCmd = new Set((gc ?? []).map((c) => c.id as string));
+    for (const l of ledger.filter((x) => x.cmd_id && goneCmd.has(x.cmd_id) && x.state !== "removed")) {
+      l.state = "removed"; l.removed_at = now.toISOString();
+      await db.from("provider_configs").update({ settings: l as never, updated_at: now.toISOString() }).eq("user_id", uid).eq("provider", `${LEDGER}${l.job_id}`);
+      log0.push(`удалён в TikTok → замена: «${(l.caption ?? "").split("\n")[0]!.slice(0, 40)}»`);
+    }
   }
   const usedJobs = new Set(ledger.flatMap((l) => [l.job_id, l.src_job ?? ""]));
   // due_at is the pacing slot for both modes (drafts too), so a slot is never filled twice.
@@ -126,7 +140,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     }
     return null;
   };
-  const reserved = new Set<string>(); let submits = 0; const log: string[] = []; const deficits: Record<string, number> = {};
+  const reserved = new Set<string>(); let submits = 0; const log: string[] = [...log0]; const deficits: Record<string, number> = {};
   if (repack.length) log.push(`перерисовываю под текущее оформление: ${Math.min(repack.length, MAX_REPACKS)} из ${repack.length}`);
   for (const [account, rule] of Object.entries(s.accounts)) {
     if (!rule.enabled || (!rule.categories.length && !rule.monitors.length)) continue;
@@ -139,10 +153,12 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
       // Buffer picks the time (its posting schedule, tuned to the audience); we only pace the volume.
       if (!agentSupportsQueue(agent.agent_version)) { log.push(`@${ch.name}: очередь Buffer требует агент 1.6`); continue; }
       const today = localYmd(now);
-      const submittedToday = ledger.filter((l) => l.account === account && l.state !== "failed" && localYmd(new Date(l.at)) === today).length;
+      // A post submitted on an earlier day and deleted on TikTok in the last 24 h is replaced today as well.
+      const credit = ledger.filter((l) => l.account === account && l.state === "removed" && l.removed_at && now.getTime() - Date.parse(l.removed_at) < 86_400_000 && localYmd(new Date(l.at)) !== today).length;
+      const submittedToday = Math.max(0, ledger.filter((l) => l.account === account && l.state !== "failed" && l.state !== "removed" && localYmd(new Date(l.at)) === today).length - credit);
       const chUpdated = (mirror ?? []).find((m) => m.kind === "buffer:channels" && m.row_key === account)?.updated_at ?? new Date(0).toISOString();
       const waiting = (mirror ?? []).filter((m) => m.kind === "buffer:posts" && (m.data as { channel?: string; status?: string }).channel === account && (m.data as { status?: string }).status === "scheduled").length
-        + ledger.filter((l) => l.account === account && l.state !== "failed" && Date.parse(l.at) > Date.parse(chUpdated)).length; // sent after the last Buffer sync
+        + ledger.filter((l) => l.account === account && l.state !== "failed" && l.state !== "removed" && Date.parse(l.at) > Date.parse(chUpdated)).length; // sent after the last Buffer sync
       free = Array.from({ length: queueAllowance(rule, submittedToday, waiting) }, () => null);
     } else {
       free = upcomingSlots(rule.times, now).filter((d) => !takenSlots.has(`${account}|${d.toISOString()}`));
