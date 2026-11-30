@@ -24,7 +24,7 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
     { to: "/news", label: "GTA VI News", icon: Newspaper, hint: "Новостные ролики" },
   ] },
   { title: "Публикация", items: [
-    { to: "/control", label: "TikTok и VPS", icon: Send, hint: "Buffer, VPS, архив" },
+    { to: "/control", label: "TikTok, YouTube и VPS", icon: Send, hint: "Buffer, YouTube, VPS, архив" },
   ] },
   { title: "Система", items: [
     { to: "/style", label: "Оформление", icon: Palette, hint: "Заголовок, плашка, субтитры роликов" },

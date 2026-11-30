@@ -8,4 +8,4 @@ curl -fsSL "$APP/vps/inverk_agent.py" -o /opt/inverk-agent/inverk_agent.py.new
 python3 -m py_compile /opt/inverk-agent/inverk_agent.py.new
 mv /opt/inverk-agent/inverk_agent.py.new /opt/inverk-agent/inverk_agent.py
 systemctl restart inverk-agent.service
-echo 'Agent updated. Check Control for a fresh 1.10 heartbeat; existing recorder and studio were not restarted.'
+echo 'Agent updated. Check Control for a fresh 1.11 heartbeat; existing recorder and studio were not restarted.'

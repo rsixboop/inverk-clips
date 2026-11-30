@@ -14,6 +14,7 @@ import { agentState, parseRedditUrl, type ServiceInfo } from "@/lib/vps-ops";
 import { Textarea } from "@/components/ui/textarea";
 import { createVpsPairing, enqueueVpsOp, revokeVpsAgent } from "@/lib/vps.functions";
 import { TikTokPanel } from "@/components/vps/TikTokPanel";
+import { YoutubePanel } from "@/components/vps/YoutubePanel";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageHeader } from "@/components/layout/Page";
 
@@ -56,8 +57,9 @@ function Control() {
       <PageHeader title="TikTok и VPS" description={<>Публикация через Buffer, архив Reddit и службы на VPS <span className="font-mono">{agent.name}</span>.</>} actions={<VpsBadge />} />
       <p className="font-mono text-[11px] text-muted-foreground">агент {agent.agent_version || "?"} · сигнал {fmt(agent.last_seen_at)} · подтверждённое время сервера {fmt(agent.last_server_ts)} · база {(agent.info as any)?.db ? "есть" : "не найдена"} · buffer.key {(agent.info as any)?.buffer_key ? "есть" : "нет"}</p>
       {st === "stale" && <p className="text-sm text-warning">Нет сигнала больше 75 с. Команды подождут и выполнятся, когда агент вернётся.</p>}
-      <Tabs defaultValue="tiktok"><TabsList><TabsTrigger value="tiktok">TikTok</TabsTrigger><TabsTrigger value="vps">VPS и архив</TabsTrigger></TabsList>
+      <Tabs defaultValue="tiktok"><TabsList><TabsTrigger value="tiktok">TikTok</TabsTrigger><TabsTrigger value="youtube">YouTube</TabsTrigger><TabsTrigger value="vps">VPS и архив</TabsTrigger></TabsList>
       <TabsContent value="tiktok"><TikTokPanel agentId={agent.id} version={agent.agent_version} rows={mirror} /></TabsContent>
+      <TabsContent value="youtube"><YoutubePanel /></TabsContent>
       <TabsContent value="vps" className="space-y-4">
       <Section title="Службы и рекордер">
         {!services.length && <p className="text-sm text-muted-foreground">Агент не нашёл служб inverk*.</p>}

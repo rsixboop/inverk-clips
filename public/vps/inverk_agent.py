@@ -11,13 +11,14 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.10"
+VERSION = "1.11"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
             "buffer_key": "/var/lib/inverk-studio/buffer.key", "units": [], "unit_glob": "inverk*",
             "rows_per_table": 500}
-OPS = {"reddit.add", "collect.set", "service.restart", "sync.now", "buffer.refresh", "buffer.check_post", "buffer.create_draft", "buffer.ready_post", "pack.render"}
+OPS = {"reddit.add", "collect.set", "service.restart", "sync.now", "buffer.refresh", "buffer.check_post", "buffer.create_draft", "buffer.ready_post", "pack.render",
+       "youtube.connect", "youtube.disconnect", "youtube.upload", "youtube.refresh"}
 
 def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -526,6 +527,181 @@ def pack_worker(c, tok):
         with pack_lock: pack_busy.discard(cmd["id"])
 
 # ---------- loop ----------
+# ---------- YouTube (own Data API project; owner 2026-11-30) ----------
+# The OAuth client file and every channel's refresh token stay on this VPS (like buffer.key); the server only ever sees
+# channel ids/titles, the device-flow user code and video stats. Connect = Google device flow ("TVs and Limited Input
+# devices" client, scope youtube): the owner types the code on google.com/device and picks the channel.
+YT_SCOPE = "https://www.googleapis.com/auth/youtube"
+YT_TOKEN_URL = "https://oauth2.googleapis.com/token"
+YT_API = "https://www.googleapis.com/youtube/v3"
+YT_REFRESH_S = int(os.environ.get("INVERK_YT_REFRESH_S", "10800"))
+YT_CHANNEL = re.compile(r"^UC[\w-]{22}$")
+yt_q = queue.Queue(); yt_busy = set(); yt_lock = threading.Lock(); _yt_tokens = {}
+
+def yt_client(c):
+    p = c.get("youtube_client") or os.path.join(CONF_DIR, "youtube_client.json")
+    try:
+        with open(p) as f: d = json.load(f)
+    except Exception: return None
+    for v in [d, *[x for x in d.values() if isinstance(x, dict)]]:
+        if isinstance(v, dict) and v.get("client_id") and v.get("client_secret"): return {"client_id": v["client_id"], "client_secret": v["client_secret"]}
+    return None
+
+def load_yt():
+    try:
+        with open(os.path.join(STATE_DIR, "youtube.json")) as f: return json.load(f)
+    except Exception: return {"channels": {}, "videos": {}}
+def save_yt(y):
+    os.makedirs(STATE_DIR, exist_ok=True); p = os.path.join(STATE_DIR, "youtube.json.tmp")
+    y["videos"] = dict(list(y.get("videos", {}).items())[-400:])
+    with open(p, "w") as f: json.dump(y, f)
+    os.chmod(p, 0o600); os.replace(p, os.path.join(STATE_DIR, "youtube.json"))
+
+def _form(url, data, timeout=30):
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode(), method="POST", headers={"content-type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try: return json.loads(e.read() or b"{}") | {"_http": e.code}
+        except Exception: return {"error": f"HTTP {e.code}", "_http": e.code}
+
+def yt_access(c, cid):
+    tok, exp = _yt_tokens.get(cid, (None, 0))
+    if tok and exp > time.time() + 60: return tok
+    cl = yt_client(c); ch = load_yt()["channels"].get(cid)
+    if not cl or not ch: raise RuntimeError("YouTube channel not connected on this VPS")
+    r = _form(YT_TOKEN_URL, {"client_id": cl["client_id"], "client_secret": cl["client_secret"], "refresh_token": ch["refresh_token"], "grant_type": "refresh_token"})
+    if not r.get("access_token"):
+        if r.get("error") == "invalid_grant":  # revoked or expired (e.g. consent screen left in Testing): reconnect needed
+            y = load_yt(); y["channels"].get(cid, {})["error"] = "Доступ отозван или истёк — подключите канал заново"; save_yt(y)
+        raise RuntimeError("YouTube token: " + str(r.get("error_description") or r.get("error") or "no access token")[:160])
+    _yt_tokens[cid] = (r["access_token"], time.time() + int(r.get("expires_in", 3600)))
+    return r["access_token"]
+
+def yt_get(tok, path, params):
+    req = urllib.request.Request(f"{YT_API}/{path}?{urllib.parse.urlencode(params)}", headers={"authorization": "Bearer " + tok})
+    with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read() or b"{}")
+
+def yt_mirror_auth(c, tok, data): call(c, {"action": "mirror", "kind": "youtube:auth", "rows": [{"key": "last", "data": data}], "full": True}, tok)
+
+def op_yt_connect(c, tok):
+    cl = yt_client(c)
+    if not cl: raise RuntimeError("Нет файла /etc/inverk-agent/youtube_client.json (OAuth client «TVs and Limited Input devices»)")
+    r = _form("https://oauth2.googleapis.com/device/code", {"client_id": cl["client_id"], "scope": YT_SCOPE})
+    if not r.get("device_code"): raise RuntimeError("Google device code: " + str(r.get("error_description") or r.get("error") or r)[:200])
+    pub = {"status": "pending", "user_code": r["user_code"], "verification_url": r.get("verification_url") or r.get("verification_uri") or "https://www.google.com/device",
+           "expires_at": iso(time.time() + int(r.get("expires_in", 1800)))}
+    yt_mirror_auth(c, tok, pub)
+    threading.Thread(target=yt_poll_device, args=(c, tok, cl, r["device_code"], int(r.get("interval", 5)), time.time() + int(r.get("expires_in", 1800)), pub), daemon=True).start()
+    return pub
+
+def yt_poll_device(c, tok, cl, device_code, interval, deadline, pub):
+    while time.time() < deadline:
+        time.sleep(interval)
+        r = _form(YT_TOKEN_URL, {"client_id": cl["client_id"], "client_secret": cl["client_secret"], "device_code": device_code, "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        err = r.get("error")
+        if err == "authorization_pending": continue
+        if err == "slow_down": interval += 5; continue
+        if err or not r.get("refresh_token"):
+            yt_mirror_auth(c, tok, {**pub, "status": "error", "error": str(r.get("error_description") or err or "нет refresh token")[:200]}); return
+        try:
+            items = yt_get(r["access_token"], "channels", {"part": "snippet", "mine": "true"}).get("items") or []
+            if not items: raise RuntimeError("у этого аккаунта нет YouTube-канала")
+            ch = items[0]; cid = ch["id"]
+            y = load_yt(); y["channels"][cid] = {"title": ch["snippet"]["title"], "refresh_token": r["refresh_token"], "connected_at": iso(time.time())}; save_yt(y)
+            _yt_tokens[cid] = (r["access_token"], time.time() + int(r.get("expires_in", 3600)))
+            yt_mirror_auth(c, tok, {"status": "done", "channel_id": cid, "title": ch["snippet"]["title"], "at": iso(time.time())})
+            mirror_youtube(c, tok)
+        except Exception as e:
+            yt_mirror_auth(c, tok, {**pub, "status": "error", "error": f"{type(e).__name__}: {e}"[:200]})
+        return
+    yt_mirror_auth(c, tok, {**pub, "status": "expired"})
+
+def op_yt_disconnect(c, tok, a):
+    y = load_yt(); ch = y["channels"].pop(a["channel_id"], None); save_yt(y); _yt_tokens.pop(a["channel_id"], None)
+    if ch:
+        try: _form("https://oauth2.googleapis.com/revoke", {"token": ch["refresh_token"]}, timeout=15)
+        except Exception: pass
+    mirror_youtube(c, tok)
+    return {"removed": bool(ch)}
+
+def op_yt_upload(c, a, cmd_id, st):
+    """Same barrier rule as Buffer: 'submitting' is saved before the upload; a crash after it is ambiguous and never
+    retried automatically. A rejected start (quota, auth, bad metadata) is definite and frees the clip."""
+    cid = a["channel_id"]
+    if not YT_CHANNEL.match(cid) or not a["video_url"].startswith("https://") or a.get("privacy") not in ("private", "unlisted", "public"): raise RuntimeError("bad upload args")
+    sub = st.setdefault("submitting", {})
+    if cmd_id in sub: raise RuntimeError("ambiguous: earlier upload had no confirmed result; check YouTube Studio before retrying")
+    acc = yt_access(c, cid)
+    t = tempfile.mkdtemp(prefix="inverk-yt-")
+    try:
+        path = os.path.join(t, "clip.mp4"); size = _download(a["video_url"], path)
+        meta = {"snippet": {"title": a["title"][:100], "description": a.get("description", "")[:5000], "tags": a.get("tags", [])[:30], "categoryId": a.get("category_id", "20")},
+                "status": {"privacyStatus": a["privacy"], "selfDeclaredMadeForKids": False}}
+        start = urllib.request.Request("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", data=json.dumps(meta).encode(), method="POST",
+            headers={"authorization": "Bearer " + acc, "content-type": "application/json; charset=UTF-8", "x-upload-content-length": str(size), "x-upload-content-type": "video/mp4"})
+        try:
+            with urllib.request.urlopen(start, timeout=30) as r: loc = r.headers.get("location")
+        except urllib.error.HTTPError as e:
+            body = e.read()[:400].decode("utf-8", "replace")
+            raise RuntimeError(f"YouTube rejected: HTTP {e.code} " + ("quota exceeded" if "quota" in body.lower() else body[:200])) from None
+        if not loc: raise RuntimeError("YouTube rejected: no upload session")
+        sub[cmd_id] = time.time(); save_state(st)
+        with open(path, "rb") as f: data = f.read()
+        put = urllib.request.Request(loc, data=data, method="PUT", headers={"content-type": "video/mp4", "content-length": str(size)})
+        try:
+            with urllib.request.urlopen(put, timeout=600) as r: v = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 and e.code not in (408, 429): sub.pop(cmd_id, None); save_state(st); raise RuntimeError(f"YouTube rejected upload: HTTP {e.code}") from None
+            raise RuntimeError(f"ambiguous: upload HTTP {e.code}; check YouTube Studio before retrying") from None
+        except Exception as e:
+            raise RuntimeError(f"ambiguous: {type(e).__name__} during upload; check YouTube Studio before retrying") from None
+        vid = v.get("id")
+        if not vid: raise RuntimeError("ambiguous: upload finished without a video id; check YouTube Studio")
+        y = load_yt(); y.setdefault("videos", {})[vid] = {"channel": cid, "at": iso(time.time()), "job_id": a.get("job_id")}; save_yt(y)
+        return {"video_id": vid, "url": f"https://youtube.com/shorts/{vid}", "privacy": (v.get("status") or {}).get("privacyStatus"), "channel_id": cid}
+    finally: shutil.rmtree(t, ignore_errors=True)
+
+def mirror_youtube(c, tok):
+    y = load_yt(); rows = []
+    for cid, ch in y["channels"].items():
+        d = {"title": ch.get("title"), "connected_at": ch.get("connected_at"), "error": ch.get("error")}
+        try:
+            it = (yt_get(yt_access(c, cid), "channels", {"part": "statistics", "id": cid}).get("items") or [{}])[0].get("statistics") or {}
+            d.update({"subscribers": int(it.get("subscriberCount", 0) or 0), "views": int(it.get("viewCount", 0) or 0), "videos": int(it.get("videoCount", 0) or 0)})
+        except Exception as e: d["error"] = d.get("error") or f"{type(e).__name__}: {e}"[:160]
+        rows.append({"key": cid, "data": d})
+    call(c, {"action": "mirror", "kind": "youtube:channels", "rows": rows, "full": True}, tok)
+    vids = list(y.get("videos", {}).items())[-200:]; vrows = []
+    for cid in {v["channel"] for _, v in vids}:
+        ids = [k for k, v in vids if v["channel"] == cid]
+        for i in range(0, len(ids), 50):
+            try: items = yt_get(yt_access(c, cid), "videos", {"part": "statistics,status,snippet", "id": ",".join(ids[i:i + 50])}).get("items") or []
+            except Exception: continue
+            for it in items:
+                s_ = it.get("statistics") or {}; stt = it.get("status") or {}
+                vrows.append({"key": it["id"], "data": {"channel": cid, "title": (it.get("snippet") or {}).get("title"), "published_at": (it.get("snippet") or {}).get("publishedAt"),
+                    "privacy": stt.get("privacyStatus"), "upload_status": stt.get("uploadStatus"), "views": int(s_.get("viewCount", 0) or 0), "likes": int(s_.get("likeCount", 0) or 0),
+                    "comments": int(s_.get("commentCount", 0) or 0), "job_id": y["videos"][it["id"]].get("job_id")}})
+    if vrows: call(c, {"action": "mirror", "kind": "youtube:videos", "rows": vrows}, tok)
+    y = load_yt(); y["last_refresh_at"] = time.time(); save_yt(y)
+    return {"channels": len(rows), "videos": len(vrows)}
+
+def yt_worker(c, tok):
+    """Uploads run off the heartbeat loop (a 30 MB upload can take a minute on a slow uplink)."""
+    while True:
+        cmd = yt_q.get(); st = load_state()
+        if cmd["id"] in st["done"]: out = st["done"][cmd["id"]]
+        else:
+            try: out = {"status": "done", "result": op_yt_upload(c, cmd.get("args") or {}, cmd["id"], st)}
+            except Exception as e: out = {"status": "failed", "error": f"{type(e).__name__}: {e}"[:400]}
+            st = load_state(); st["done"][cmd["id"]] = out; save_state(st)
+        for _ in range(3):
+            try: call(c, {"action": "result", "id": cmd["id"], **out}, tok); break
+            except Exception: time.sleep(10)
+        with yt_lock: yt_busy.discard(cmd["id"])
+
+
 def run_op(c, tok, cmd, st):
     if cmd["id"] in st["done"]: return st["done"][cmd["id"]]  # already executed: report the same outcome again
     op, a = cmd["op"], cmd.get("args") or {}
@@ -543,6 +719,9 @@ def run_op(c, tok, cmd, st):
         elif op == "sync.now": r = mirror_db(c, tok)
         elif op == "buffer.refresh": r = mirror_buffer(c, tok)
         elif op == "buffer.check_post": r = op_check_post(c, a, tok)
+        elif op == "youtube.connect": r = op_yt_connect(c, tok)
+        elif op == "youtube.disconnect": r = op_yt_disconnect(c, tok, a)
+        elif op == "youtube.refresh": r = mirror_youtube(c, tok)
         out = {"status": "done", "result": r}
     except Exception as e: out = {"status": "failed", "error": f"{type(e).__name__}: {e}"[:400]}
     st["done"][cmd["id"]] = out; save_state(st); return out
@@ -554,13 +733,14 @@ def main_loop():
     next_buf = load_buf().get("last_refresh_at", 0) + BUFFER_REFRESH_S  # a restart never forces an extra Buffer call
     log("agent", VERSION, "->", c["server"])
     threading.Thread(target=pack_worker, args=(c, tok), daemon=True).start()
+    threading.Thread(target=yt_worker, args=(c, tok), daemon=True).start()
     while True:
         t0 = time.time()
         try:
             global FF_INFO
             if FF_INFO is None: FF_INFO = {**ffmpeg_info(), "fonts": ensure_fonts(c)}
             elif not FF_INFO.get("fonts") and time.time() % 3600 < 35: FF_INFO["fonts"] = ensure_fonts(c)
-            info = {"db": os.path.exists(c["db"]), "buffer_key": os.path.exists(c["buffer_key"]), "host": os.uname().nodename, **FF_INFO, "pack_queue": pack_q.qsize() + len(pack_busy)}
+            info = {"db": os.path.exists(c["db"]), "buffer_key": os.path.exists(c["buffer_key"]), "youtube_client": yt_client(c) is not None, "youtube_channels": len(load_yt()["channels"]), "host": os.uname().nodename, **FF_INFO, "pack_queue": pack_q.qsize() + len(pack_busy)}
             r = call(c, {"action": "heartbeat", "version": VERSION, "last_server_ts": last_ts, "services": services(c), "info": info}, tok)
             last_ts = r.get("server_ts"); st["last_server_ts"] = last_ts; save_state(st)
             for cmd in r.get("commands", []):
@@ -569,9 +749,19 @@ def main_loop():
                         if cmd["id"] in pack_busy: continue  # already queued/rendering (server resends after 2 min)
                         pack_busy.add(cmd["id"])
                     pack_q.put(cmd); continue
+                if cmd.get("op") == "youtube.upload":
+                    with yt_lock:
+                        if cmd["id"] in yt_busy: continue
+                        yt_busy.add(cmd["id"])
+                    yt_q.put(cmd); continue
                 out = run_op(c, tok, cmd, st); call(c, {"action": "result", "id": cmd["id"], **out}, tok)
             m = os.path.getmtime(c["db"]) if os.path.exists(c["db"]) else None
             if time.time() >= next_db or m != mtime: mirror_db(c, tok); mtime = m; next_db = time.time() + 300
+            y = load_yt()
+            if y["channels"] and time.time() - y.get("last_refresh_at", 0) >= YT_REFRESH_S:
+                y["last_refresh_at"] = time.time(); save_yt(y)  # first: a failing refresh never retries every 30 s
+                try: mirror_youtube(c, tok)
+                except Exception as e: log("youtube:", e)
             if time.time() >= next_buf:
                 next_buf = time.time() + BUFFER_REFRESH_S  # set first: a failing refresh must not retry every 30 s
                 try: sync_key(c)

@@ -41,6 +41,15 @@ export const VPS_OPS = {
     sheet_upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/).optional(), // agent 1.7+: frame contact sheet for the safety check
     trim_start: z.number().min(0).max(600).optional(), trim_dur: z.number().min(1).max(600).optional(), // agent 1.9+: smart start/end
   }).strict(),
+  // YouTube (agent 1.11+): device-flow connect, server-built uploads; OAuth client + refresh tokens stay on the VPS.
+  "youtube.connect": z.object({}).strict(),
+  "youtube.refresh": z.object({}).strict(),
+  "youtube.disconnect": z.object({ channel_id: z.string().regex(/^UC[\w-]{22}$/) }).strict(),
+  "youtube.upload": z.object({
+    job_id: z.string().uuid(), channel_id: z.string().regex(/^UC[\w-]{22}$/), video_url: z.string().max(3000).regex(/^https:\/\/\S+$/),
+    title: z.string().min(1).max(100), description: z.string().max(5000), tags: z.array(z.string().max(60)).max(30),
+    privacy: z.enum(["private", "unlisted", "public"]), category_id: z.string().regex(/^\d{1,3}$/).optional(),
+  }).strict(),
 } as const;
 export type VpsOp = keyof typeof VPS_OPS;
 export const VPS_OP_NAMES = Object.keys(VPS_OPS) as VpsOp[];
@@ -51,7 +60,7 @@ export function parseOp(op: string, args: unknown): { op: VpsOp; args: Record<st
 }
 
 /** Mirror kinds the server accepts; only non-secret, allowlisted fields are sent by the agent. */
-export const MIRROR_KINDS = ["stories", "settings", "buffer:channels", "buffer:posts", "buffer:error"] as const;
+export const MIRROR_KINDS = ["stories", "settings", "buffer:channels", "buffer:posts", "buffer:error", "youtube:auth", "youtube:channels", "youtube:videos"] as const;
 
 export const HEARTBEAT_S = 30;
 export type AgentState = "never" | "online" | "stale" | "revoked";
@@ -89,4 +98,10 @@ export function agentSupportsQueue(version?: string | null): boolean {
 export function agentSupportsTrim(version?: string | null): boolean {
   const m = /^(\d+)\.(\d+)/.exec(version ?? "");
   return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 9));
+}
+
+/** YouTube connect/upload need agent 1.11. */
+export function agentSupportsYoutube(version?: string | null): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 11));
 }

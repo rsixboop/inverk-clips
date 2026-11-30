@@ -54,6 +54,16 @@ export async function drainAutopost(budgetMs = 15_000, onlyUser?: string, force 
     try { notes[o.user_id] = await runOwner(db, o.user_id, force); }
     catch (e) { notes[o.user_id] = `ошибка: ${(e as Error).message.slice(0, 200)}`; }
   }
+  // YouTube Shorts run on their own switch and pace, after TikTok.
+  let yq = db.from("provider_configs").select("user_id").eq("provider", "youtube").eq("settings->>enabled", "true");
+  if (onlyUser) yq = yq.eq("user_id", onlyUser);
+  const { data: ytOwners } = await yq;
+  const { runYoutube } = await import("./youtube.server");
+  for (const o of ytOwners ?? []) {
+    if (Date.now() - t0 > budgetMs) break;
+    try { const n = await runYoutube(db, o.user_id, force); notes[o.user_id] = [notes[o.user_id], `YouTube: ${n}`].filter(Boolean).join(" · "); }
+    catch (e) { console.error("youtube autopost", e); }
+  }
   return notes;
 }
 
@@ -96,40 +106,9 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   // due_at is the pacing slot for both modes (drafts too), so a slot is never filled twice.
   const takenSlots = new Set(ledger.filter((l) => l.state !== "failed" && l.due_at).map((l) => `${l.account}|${l.due_at}`));
 
-  // Packed pool with its source highlight (monitor + ranking signals).
-  const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at,output_path").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
-  const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
-  const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds).eq("status", "done") : { data: [] }; // "unavailable" = fragment or withdrawn
-  // Removed (archived) streamers are never posted (owner removed xQc 2026-11-30).
-  const { data: gone } = await db.from("live_monitors").select("id").eq("user_id", uid).not("archived_at", "is", null);
-  const archived = new Set((gone ?? []).map((m) => m.id as string));
-  const hlBy = new Map((hls ?? []).filter((h) => !archived.has(h.monitor_id as string)).map((h) => [h.job_id as string, h]));
-  const { getRatings } = await import("./ratings.server");
-  const ratings = await getRatings(db, uid, srcIds);
-  // Only post packages rendered with the current design / owner style; outdated ones are re-rendered first.
-  const { packOutdated, requestPack } = await import("./pack.server");
-  const [{ data: packRows }, { data: styleRow }, { data: agentRow }] = await Promise.all([
-    srcIds.length ? db.from("provider_configs").select("provider,settings").eq("user_id", uid).in("provider", srcIds.map((id) => `pack:${id}`)) : Promise.resolve({ data: [] as { provider: string; settings: unknown }[] }),
-    db.from("provider_configs").select("updated_at").eq("user_id", uid).eq("provider", "pack_style").maybeSingle(),
-    db.from("vps_agents").select("info").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle(),
-  ]);
-  const packOf = new Map((packRows ?? []).map((r) => [r.provider.slice(5), r.settings as { state?: string; design?: number; style_at?: string | null; brand_font?: boolean }]));
-  const fontsNow = (agentRow?.info as { fonts?: boolean } | null)?.fonts === true;
-  // Audience feedback (real TikTok views) softly re-weights streamers once enough posts have settled.
-  const { audience: loadAudience, streamerFactor } = await import("./audience.server");
-  const aud = await loadAudience(db, uid).catch(() => null);
-  const repack: string[] = [];
-  const pool = (packed ?? []).flatMap((j) => {
-    const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
-    if (!h || usedJobs.has(j.id) || usedJobs.has(src)) return [];
-    const pk = packOf.get(src);
-    if (!pk || pk.state !== "done") return []; // being (re-)rendered
-    if (packOutdated(pk, styleRow?.updated_at ?? null, fontsNow)) { repack.push(src); return []; }
-    const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
-    const rank = ratedRank(rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), ratings.get(src)?.v);
-    if (rank === null) return []; // owner 👎 in the feed
-    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank: rank * streamerFactor(aud, h.monitor_id as string), reason: h.reason as string | null }];
-  }).sort((a, b) => b.rank - a.rank);
+  const { all: allPacked, repack: allRepack } = await packedPool(db, uid);
+  const pool = allPacked.filter((p) => !usedJobs.has(p.job_id) && !usedJobs.has(p.src));
+  const repack = allRepack.filter((src) => !usedJobs.has(src));
   for (const src of repack.slice(0, MAX_REPACKS)) { try { await requestPack(uid, src); } catch { /* source gone */ } }
 
   // Content safety (owner rule): a clip is posted only after a vision check found no nudity; blocked clips never return.
@@ -191,6 +170,47 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");
 }
 
+export type PoolItem = { job_id: string; src: string; output_path: string | null; category: string | null; monitor_id: string; rank: number; reason: string | null };
+/** Finished, current-design packages of live clips (not 👎, streamer not removed), best first; `repack` = sources whose
+ *  package is outdated and must be re-rendered before posting. Shared by TikTok autopost and YouTube. */
+export async function packedPool(db: Db, uid: string): Promise<{ all: PoolItem[]; repack: string[] }> {
+  // Packed pool with its source highlight (monitor + ranking signals).
+  const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at,output_path").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
+  const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
+  const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds).eq("status", "done") : { data: [] }; // "unavailable" = fragment or withdrawn
+  // Removed (archived) streamers are never posted (owner removed xQc 2026-11-30).
+  const { data: gone } = await db.from("live_monitors").select("id").eq("user_id", uid).not("archived_at", "is", null);
+  const archived = new Set((gone ?? []).map((m) => m.id as string));
+  const hlBy = new Map((hls ?? []).filter((h) => !archived.has(h.monitor_id as string)).map((h) => [h.job_id as string, h]));
+  const { getRatings } = await import("./ratings.server");
+  const ratings = await getRatings(db, uid, srcIds);
+  // Only post packages rendered with the current design / owner style; outdated ones are re-rendered first.
+  const { packOutdated, requestPack } = await import("./pack.server");
+  const [{ data: packRows }, { data: styleRow }, { data: agentRow }] = await Promise.all([
+    srcIds.length ? db.from("provider_configs").select("provider,settings").eq("user_id", uid).in("provider", srcIds.map((id) => `pack:${id}`)) : Promise.resolve({ data: [] as { provider: string; settings: unknown }[] }),
+    db.from("provider_configs").select("updated_at").eq("user_id", uid).eq("provider", "pack_style").maybeSingle(),
+    db.from("vps_agents").select("info").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle(),
+  ]);
+  const packOf = new Map((packRows ?? []).map((r) => [r.provider.slice(5), r.settings as { state?: string; design?: number; style_at?: string | null; brand_font?: boolean }]));
+  const fontsNow = (agentRow?.info as { fonts?: boolean } | null)?.fonts === true;
+  // Audience feedback (real TikTok views) softly re-weights streamers once enough posts have settled.
+  const { audience: loadAudience, streamerFactor } = await import("./audience.server");
+  const aud = await loadAudience(db, uid).catch(() => null);
+  const repack: string[] = [];
+  const all = (packed ?? []).flatMap((j) => {
+    const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
+    if (!h) return [];
+    const pk = packOf.get(src);
+    if (!pk || pk.state !== "done") return []; // being (re-)rendered
+    if (packOutdated(pk, styleRow?.updated_at ?? null, fontsNow)) { repack.push(src); return []; }
+    const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
+    const rank = ratedRank(rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), ratings.get(src)?.v);
+    if (rank === null) return []; // owner 👎 in the feed
+    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank: rank * streamerFactor(aud, h.monitor_id as string), reason: h.reason as string | null }];
+  }).sort((a, b) => b.rank - a.rank);
+  return { all, repack };
+}
+
 async function submitOne(db: Db, uid: string, agentId: string, account: string, name: string, rule: AutopostSettings["accounts"][string], pick: { job_id: string; src: string; monitor_id: string; reason: string | null; category?: string | null | undefined }, slot: Date | null): Promise<string> {
   const key = `${LEDGER}${pick.job_id}`; const at = new Date().toISOString();
   const base: LedgerRow = { job_id: pick.job_id, src_job: pick.src, account, due_at: slot ? slot.toISOString() : null, mode: rule.mode, state: "submitting", at };
@@ -239,7 +259,7 @@ Then 3-5 relevant hashtags about THIS clip only: its category/game (given below)
 No swearing or obscene words anywhere (TikTok cuts reach), even if the streamer swears — describe it neutrally.
 Return strict JSON {"hook": string, "hashtags": [string]}.`;
 
-async function makeCaption(db: Db, uid: string, pick: { src: string; monitor_id: string; reason: string | null; category: string | null }, hashtags: string): Promise<string> {
+export async function makeCaption(db: Db, uid: string, pick: { src: string; monitor_id: string; reason: string | null; category: string | null }, hashtags: string): Promise<string> {
   const { data: mon } = await db.from("live_monitors").select("channel_title,input,stats").eq("id", pick.monitor_id).maybeSingle();
   const channel = mon?.channel_title ?? mon?.input ?? null;
   const { data: ca } = await db.from("clip_analysis").select("description,words").eq("job_id", pick.src).eq("user_id", uid).limit(1).maybeSingle();
