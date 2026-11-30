@@ -7,7 +7,8 @@ import { sheetPath } from "@/lib/pack-captions";
 import { sanitizeStyleConfig, styleFor, type PackStyle } from "@/lib/pack-style";
 import { maskProfanity } from "@/lib/profanity";
 import { buildAss, titleLines, normalizeWords, boxFromVertical, validLayout, gameFocus, DEFAULT_STYLE, type Word, type PackLayout } from "@/lib/pack-captions";
-import { agentSupportsPack } from "@/lib/vps-ops";
+import { agentSupportsPack, agentSupportsTrim } from "@/lib/vps-ops";
+import { clampTrim, shiftWords, peakOffset, type Trim } from "@/lib/pack-trim";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
@@ -19,12 +20,12 @@ export type PackState = {
   layout?: (PackLayout & { fx: number; source: string }) | undefined; src_kind?: "master" | "vertical" | undefined;
   cmd_id?: string | undefined; render_since?: string | undefined; out_path?: string | undefined; out_job?: string | undefined;
   note?: string | undefined; error?: string | undefined; result?: Record<string, unknown> | undefined;
-  title?: string[] | undefined; badge?: string | undefined;
+  title?: string[] | undefined; badge?: string | undefined; trim?: Trim | undefined;
   /** What the package was rendered with: outdated packages are re-rendered before autoposting. */
   design?: number | undefined; style_at?: string | null | undefined; brand_font?: boolean | undefined;
 };
 /** Bump when the package look changes in code (overlays, crop, fonts): unposted packages are re-rendered. */
-export const PACK_DESIGN_REV = 4; // 4: swear words masked in titles/captions
+export const PACK_DESIGN_REV = 5; // 4: swear words masked; 5: smart start/end (dead first seconds cut)
 
 /** True when a finished package predates the current design, the owner's last style save, or the brand font. */
 export function packOutdated(s: Pick<PackState, "design" | "style_at" | "brand_font">, styleSavedAt: string | null, fontsNow: boolean): boolean {
@@ -121,7 +122,8 @@ async function step(db: Db, r: Row) {
     const { data: listing } = await db.storage.from("outputs").list(job.output_path.split("/").slice(0, -1).join("/"), { search: masterPath(job.output_path).split("/").pop() });
     const src_kind = (listing ?? []).some((o) => masterPath(job.output_path!).endsWith(o.name)) ? "master" : "vertical";
     const overlay = await packOverlay(db, uid, job.id, s.words ?? []);
-    return save(db, r, { ...s, state: "render", layout, src_kind, title: overlay.title, badge: overlay.badge, render_since: new Date().toISOString() });
+    const trim = await packTrim(db, uid, job.id, s.words ?? [], Number(job.target_seconds) || 0);
+    return save(db, r, { ...s, state: "render", layout, src_kind, title: overlay.title, badge: overlay.badge, trim, render_since: new Date().toISOString() });
   }
   if (s.state === "render") {
     const { data: agent } = await db.from("vps_agents").select("id,agent_version,last_seen_at,info").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle();
@@ -139,7 +141,11 @@ async function step(db: Db, r: Row) {
     // Layout (1080×1920): webcam 0–700 with the channel badge and a 2-line hook title on the seam; captions in the
     // lower game area above TikTok's bottom UI. Without a webcam: title above the square game, captions below it.
     const { style: st, updated_at: style_at } = await packStyleRow(db, uid, (job.plan as { category?: { id?: string | null } | null } | null)?.category?.id ?? null);
-    const ass = info.libass === false ? "" : packAss({ words: captions ? words : [], cam: Boolean(L.cam), title: s.title, badge: s.badge, brandFont: info.fonts === true, style: st, clipEnd: Number(job.target_seconds) + 5 });
+    // Smart start/end (agent 1.9+): captions are re-timed to the trimmed clip.
+    const tr = s.trim && agentSupportsTrim(agent!.agent_version) && (s.trim.start > 0 || s.trim.end != null) ? s.trim : null;
+    const clipWords = tr ? shiftWords(words, tr) : words;
+    const clipEnd = (tr?.end ?? Number(job.target_seconds) + 5) - (tr?.start ?? 0);
+    const ass = info.libass === false ? "" : packAss({ words: captions ? clipWords : [], cam: Boolean(L.cam), title: s.title, badge: s.badge, brandFont: info.fonts === true, style: st, clipEnd });
     const out_path = `${uid}/packed/${job.id}.mp4`;
     const src = s.src_kind === "master" ? masterPath(job.output_path) : job.output_path;
     const { data: down } = await db.storage.from("outputs").createSignedUrl(src, 7200);
@@ -150,6 +156,7 @@ async function step(db: Db, r: Row) {
     await db.from("vps_commands").upsert({ user_id: uid, agent_id: agent!.id, op: "pack.render", idem_key, args: {
       src_url: down.signedUrl, src_kind: s.src_kind ?? "vertical", cam: L.cam, game: L.game, game_fx: L.fx, ass, upload_url: up.signedUrl,
       ...(sheetUp ? { sheet_upload_url: sheetUp.signedUrl } : {}), // agent 1.7+ uploads a frame contact sheet (content-safety check)
+      ...(tr ? { trim_start: tr.start, ...(tr.end != null ? { trim_dur: Math.round((tr.end - tr.start) * 10) / 10 } : {}) } : {}),
     } as never }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
     const { data: cmd } = await db.from("vps_commands").select("id").eq("user_id", uid).eq("idem_key", idem_key).single();
     return save(db, r, { ...s, state: "rendering", cmd_id: cmd?.id, out_path, render_since: new Date().toISOString(), design: PACK_DESIGN_REV, style_at, brand_font: info.fonts === true, note: captions ? undefined : (s.note ?? "без субтитров") });
@@ -264,4 +271,38 @@ export function packAss(a: { words: Word[]; cam: boolean; title?: string[] | und
   // Burned-in speech: swear words keep their first/last letter, the rest is starred (TikTok reads on-screen text).
   const words = hasCaps ? a.words.map((w) => ({ ...w, word: maskProfanity(w.word) })) : [];
   return buildAss(words, { ...DEFAULT_STYLE, y: a.cam ? st.captions.y : 1560, fontSize: st.captions.size, maxWords: st.captions.maxWords }, a.clipEnd, extras);
+}
+
+const TRIM_PROMPT = `You edit short vertical clips cut from Russian-speaking live streams for TikTok. Viewers decide in the first 1–2 seconds whether to stay, so the clip must open where things start happening — but a viewer must still understand the payoff.
+You get the timestamped transcript (seconds from the clip start), the clip length and the moment the chat reacted hardest ("peak").
+Choose:
+- start: the second where the setup that leads to the payoff begins. Skip greetings, filler, reading chat/donations and dead air before it. If the opening already matters, return 0.
+- end: shortly after the reaction/payoff finishes (a laugh, a punchline, the reaction to it). Return null to keep the original ending.
+Keep at least 12 s. Never start later than 3 s before the peak. When unsure, trim less.
+Return strict JSON {"start": number, "end": number | null, "why": short Russian reason}.`;
+
+/** Smart start/end for a package: AI proposal for chat/event clips (one cheap text call), safety rules always. */
+async function packTrim(db: Db, uid: string, jobId: string, words: Word[], duration: number): Promise<Trim | undefined> {
+  if (!duration) return undefined;
+  const { data: h } = await db.from("live_highlights").select("trigger,start_at,peak_at,reason").eq("job_id", jobId).eq("user_id", uid).limit(1).maybeSingle();
+  if (!h) return undefined;
+  const peak = peakOffset(h as { trigger?: string | null; start_at: string; peak_at?: string | null });
+  let proposed: { start?: number | null; end?: number | null } | null = null;
+  // Speech clips are already cut setup→payoff by the judge: only dead air is removed (no AI call).
+  if (h.trigger !== "speech" && words.length >= 4) {
+    try {
+      const { aiRespond } = await import("@/lib/providers/llm.server");
+      const lines: string[] = []; let cur = ""; let t0 = 0;
+      for (const w of words) { if (!cur) t0 = w.start; cur += (cur ? " " : "") + w.word; if (cur.length > 60) { lines.push(`[${t0.toFixed(1)}] ${cur}`); cur = ""; } }
+      if (cur) lines.push(`[${t0.toFixed(1)}] ${cur}`);
+      const r = await aiRespond({ instructions: TRIM_PROMPT, input: [{ role: "user", content: [{ type: "input_text",
+        text: `Clip length: ${duration.toFixed(1)} s\nPeak: ${peak != null ? peak.toFixed(1) + " s" : "unknown"}\nWhy it was picked: ${String(h.reason ?? "").slice(0, 200)}\nTranscript:\n${lines.join("\n").slice(0, 5000)}` }] }] },
+        { task: "caption", json: true, maxTokens: 1200, userId: uid });
+      const j = JSON.parse(/\{[\s\S]*\}/.exec(r.output_text ?? "")?.[0] ?? "{}") as { start?: unknown; end?: unknown };
+      proposed = { start: Number.isFinite(Number(j.start)) ? Number(j.start) : null, end: j.end == null || !Number.isFinite(Number(j.end)) ? null : Number(j.end) };
+    } catch { proposed = null; }
+  } else if (h.trigger !== "speech" && peak != null) {
+    proposed = { start: peak - 15 }; // no speech to read: keep 15 s of run-up before the chat peak
+  }
+  return clampTrim({ proposed, peak, duration, words });
 }

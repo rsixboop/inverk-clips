@@ -66,7 +66,7 @@ export const styleTestRender = createServerFn({ method: "POST" }).middleware([re
     const db = await admin(); const uid = context.userId;
     const style: PackStyle = sanitizeStyle(data.style);
     const { data: pr } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", `pack:${data.jobId}`).maybeSingle();
-    const s = pr?.settings as { state?: string; layout?: { cam: unknown; game: unknown; fx: number }; src_kind?: "master" | "vertical"; title?: string[]; badge?: string } | null;
+    const s = pr?.settings as { state?: string; layout?: { cam: unknown; game: unknown; fx: number }; src_kind?: "master" | "vertical"; title?: string[]; badge?: string; trim?: { start: number; end: number | null } } | null;
     if (!s || s.state !== "done" || !s.layout) throw new Error("Этот клип ещё не упакован");
     const { data: job } = await db.from("jobs").select("id,output_path,target_seconds").eq("id", data.jobId).eq("user_id", uid).maybeSingle();
     if (!job?.output_path) throw new Error("Клип не найден");
@@ -78,7 +78,11 @@ export const styleTestRender = createServerFn({ method: "POST" }).middleware([re
     const { normalizeWords, titleLines } = await import("@/lib/pack-captions");
     const { packAss } = await import("@/server/pack.server");
     const title = data.title?.length ? titleLines(data.title) : (s.title ?? []);
-    const ass = packAss({ words: normalizeWords(ca?.words), cam: Boolean(s.layout.cam), title, badge: s.badge, brandFont: info.fonts === true, style, clipEnd: Number(job.target_seconds) + 5 });
+    const { agentSupportsTrim } = await import("@/lib/vps-ops");
+    const { shiftWords } = await import("@/lib/pack-trim");
+    const tr = s.trim && agentSupportsTrim(agent.agent_version) && (s.trim.start > 0 || s.trim.end != null) ? s.trim : null;
+    const words = normalizeWords(ca?.words);
+    const ass = packAss({ words: tr ? shiftWords(words, tr) : words, cam: Boolean(s.layout.cam), title, badge: s.badge, brandFont: info.fonts === true, style, clipEnd: (tr?.end ?? Number(job.target_seconds) + 5) - (tr?.start ?? 0) });
     // Keep only a handful of previews around.
     const { data: old } = await db.storage.from("outputs").list(`${uid}/preview`, { limit: 100, sortBy: { column: "created_at", order: "desc" } });
     const stale = (old ?? []).slice(5).map((o) => `${uid}/preview/${o.name}`);
@@ -91,6 +95,7 @@ export const styleTestRender = createServerFn({ method: "POST" }).middleware([re
     const idem_key = `packprev:${job.id}:${Date.now()}`;
     const { data: cmd, error } = await db.from("vps_commands").insert({ user_id: uid, agent_id: agent.id, op: "pack.render", idem_key, args: {
       src_url: down.signedUrl, src_kind: s.src_kind ?? "vertical", cam: s.layout.cam, game: s.layout.game, game_fx: s.layout.fx, ass, upload_url: up.signedUrl,
+      ...(tr ? { trim_start: tr.start, ...(tr.end != null ? { trim_dur: Math.round((tr.end - tr.start) * 10) / 10 } : {}) } : {}),
     } as never }).select("id").single();
     if (error || !cmd) throw new Error(error?.message ?? "Команда не создана");
     return { cmdId: cmd.id, path: out };

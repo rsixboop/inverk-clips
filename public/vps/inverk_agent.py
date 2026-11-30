@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.8"
+VERSION = "1.9"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -458,7 +458,12 @@ def pack_render(a):
         subs = bool(a.get("ass"))
         if subs:
             with open(os.path.join(t, "pack.ass"), "w", encoding="utf-8") as f: f.write(a["ass"])
-        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", "src.mp4", "-filter_complex", pack_filter(a["src_kind"], cam, game, subs, fx),
+        # Smart start/end chosen by the server (captions already re-timed to the trimmed clip).
+        ss = float(a.get("trim_start") or 0); td = a.get("trim_dur")
+        if not 0 <= ss <= 600 or (td is not None and not 1 <= float(td) <= 600): raise RuntimeError("bad trim")
+        trim_in = ["-ss", f"{ss:.2f}"] if ss > 0 else []
+        trim_out = ["-t", f"{float(td):.2f}"] if td is not None else []
+        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", *trim_in, "-i", "src.mp4", *trim_out, "-filter_complex", pack_filter(a["src_kind"], cam, game, subs, fx),
                "-map", "[v]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-r", "30",
                "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "out.mp4"]
         t0 = time.time()
@@ -470,7 +475,7 @@ def pack_render(a):
             with urllib.request.urlopen(req, timeout=300) as resp: resp.read()
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"upload HTTP {e.code}: " + re.sub(r"token=[^&\s]+", "token=***", e.read()[:150].decode("utf-8", "replace"))) from None
-        res = {"bytes": len(data), "src_bytes": size, "render_s": round(time.time() - t0, 1), "layout": "cam" if cam else "game", "captions": subs}
+        res = {"bytes": len(data), "src_bytes": size, "render_s": round(time.time() - t0, 1), "layout": "cam" if cam else "game", "captions": subs, "trim": [ss, td]}
         if str(a.get("sheet_upload_url", "")).startswith("https://"):
             # Contact sheet for the server's content-safety check: up to 48 evenly spaced frames of the finished video.
             try: res["sheet_bytes"] = pack_sheet(ff, t, a["sheet_upload_url"])

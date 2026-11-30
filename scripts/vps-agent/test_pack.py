@@ -63,6 +63,21 @@ class Pack(unittest.TestCase):
         p = os.path.join(self.d, "sheet.jpg"); open(p, "wb").write(sheet[0][1])
         wh = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", p], capture_output=True, text=True).stdout.strip()
         self.assertEqual(wh, "1440,3416")
+    def test_trim_cuts_start_and_length(self):
+        ups = []
+        def fake_download(url, path): shutil.copy(self.src["master"], path); return os.path.getsize(path)
+        class Resp:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s): return b"{}"
+        def fake_urlopen(req, timeout=0): ups.append(req.data); return Resp()
+        with patch.object(A, "_download", side_effect=fake_download), patch.object(A.urllib.request, "urlopen", side_effect=fake_urlopen):
+            r = A.pack_render({"src_url": "https://x/src", "upload_url": "https://x/up", "src_kind": "master", "cam": None, "game": [0, 0, 1, 1], "game_fx": 0.5, "ass": "", "trim_start": 0.4, "trim_dur": 1.5})
+        p = os.path.join(self.d, "trim.mp4"); open(p, "wb").write(ups[0])
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p], capture_output=True, text=True).stdout)
+        self.assertAlmostEqual(dur, 1.5, delta=0.15); self.assertEqual(r["trim"], [0.4, 1.5])
+        with self.assertRaises(RuntimeError):
+            with patch.object(A, "_download", side_effect=fake_download): A.pack_render({"src_url": "https://x/src", "upload_url": "https://x/up", "src_kind": "master", "cam": None, "game": [0, 0, 1, 1], "game_fx": 0.5, "ass": "", "trim_start": -1})
     def test_resent_render_is_not_queued_twice(self):
         A.pack_busy.clear()
         with A.pack_lock: A.pack_busy.add("c1")

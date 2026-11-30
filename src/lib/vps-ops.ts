@@ -38,6 +38,7 @@ export const VPS_OPS = {
     src_kind: z.enum(["vertical", "master"]), cam: z.array(z.number().min(0).max(1)).length(4).nullable(),
     game: z.array(z.number().min(0).max(1)).length(4), game_fx: z.number().min(0).max(1), ass: z.string().max(400_000),
     sheet_upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/).optional(), // agent 1.7+: frame contact sheet for the safety check
+    trim_start: z.number().min(0).max(600).optional(), trim_dur: z.number().min(1).max(600).optional(), // agent 1.9+: smart start/end
   }).strict(),
 } as const;
 export type VpsOp = keyof typeof VPS_OPS;
@@ -81,4 +82,10 @@ export function agentSupportsPack(version?: string | null): boolean {
 export function agentSupportsQueue(version?: string | null): boolean {
   const m = /^(\d+)\.(\d+)/.exec(version ?? "");
   return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 6));
+}
+
+/** pack.render trim_start/trim_dur (smart start/end of packaged clips) needs agent 1.9. */
+export function agentSupportsTrim(version?: string | null): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 9));
 }

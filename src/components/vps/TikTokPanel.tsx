@@ -17,7 +17,7 @@ type Row = { kind: string; row_key: string; data: any; updated_at: string };
 type Mode = "draft" | "queue" | "schedule" | "publish";
 /** Buffer connects social accounts only in its own UI (the API publishes to already connected channels). */
 const BUFFER_CHANNELS_URL = "https://account.buffer.com/channels";
-const LATEST_AGENT = "1.8";
+const LATEST_AGENT = "1.9";
 const UPDATE_CMD = "curl -fsSL https://inverk-clips.lovable.app/vps/update.sh | sudo bash";
 
 function agentLatest(v?: string | null) {
