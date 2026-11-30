@@ -1,4 +1,5 @@
 // Visual game check: one real recent stream frame → vision model → stored, timestamped scene.
+import { MOMENT_RUBRIC, normalizeMoment } from "@/lib/moment";
 import { detectSwitch, normalizeScene, SCENE_INTERVAL_MS, TWITCH_SCENE_INTERVAL_MS, type Scene } from "@/lib/live-scene";
 type Admin = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 export const MAX_FRAME_BYTES = 400_000;
@@ -50,10 +51,26 @@ export async function judgeDialogue(lines: { t: number; text: string }[], taste 
   const { aiRespond } = await import("@/lib/providers/llm.server");
   const transcript = lines.map((l) => `[${l.t.toFixed(1)}] ${l.text}`).join("\n").slice(0, 6000);
   const r: any = await aiRespond({ model: "openai/gpt-6-astra",
-    instructions: "You read a timestamped transcript (seconds) of a live game stream, Russian or English, streamer and possibly game dialogue mixed. Decide whether it contains a moment worth a short vertical clip: a funny exchange, a strong reaction to something surprising, a conflict, a punchline, a dramatic story beat. Reject routine commentary, reading chat, greetings, ads/donation reading, silence, filler. Be conservative. Pick the tightest span from setup (what triggers it) to reaction/payoff, 8-60 s. Return strict JSON {\"keep\": boolean, \"score\": 0..1, \"start\": seconds, \"end\": seconds, \"reason\": short concrete reason in Russian, \"setup\": short, \"payoff\": short}." + taste,
+    instructions: "You read a timestamped transcript (seconds) of a live stream, Russian or English, streamer and possibly game dialogue mixed. Find the single best moment for a short vertical clip: a funny exchange, a strong reaction to something surprising, a conflict, a punchline, a dramatic story beat. Routine commentary, reading chat, greetings, ads/donation reading, silence and filler are not moments. Pick the tightest span from setup (what triggers it) to reaction/payoff, 8-60 s.\n" + MOMENT_RUBRIC + "\nYou only hear speech, so judge whether the WORDS alone make it land. Return strict JSON {\"keep\": boolean (true only for 8+), \"score\": 1..10, \"start\": seconds, \"end\": seconds, \"reason\": short concrete reason in Russian, \"setup\": short, \"payoff\": short}." + taste,
     input: [{ role: "user", content: [{ type: "input_text", text: transcript }] }] } as any, { task: "dialogue" });
   let out: string | undefined = r?.output_text;
   if (!out) for (const o of r?.output ?? []) for (const x of o?.content ?? []) if (x?.type === "output_text") out = x.text;
   const m = out?.match(/\{[\s\S]*\}/); if (!m) throw new Error("judge: no JSON");
   return normalizeSpeechJudge(JSON.parse(m[0]), lines);
+}
+
+/** Chat-spike moment judge: buildup / action / reaction frames + what chat wrote + any transcript → one rubric verdict.
+ *  Replaces three single-frame scene calls with one call, and also returns the per-frame scenes the recorder's decide() uses. */
+export async function judgeMoment(frames: string[], ctx: { chat: string; lines: { t: number; text: string }[]; game: string | null; taste: string }) {
+  const { aiRespond } = await import("@/lib/providers/llm.server");
+  const transcript = ctx.lines.map((l) => `[${l.t.toFixed(1)}] ${l.text}`).join("\n").slice(0, 3000);
+  const text = [`Stream category: ${ctx.game ?? "unknown"}.`, ctx.chat ? `Chat at the spike (what viewers typed): ${ctx.chat.replace(/^чат: /, "")}` : "Chat text: not available.",
+    transcript ? `Streamer speech around the moment (seconds from clip start):\n${transcript}` : "Speech: not available.", `Frames in time order: 1 = buildup (~6 s before the spike), 2 = the spike, 3 = reaction (~6 s after).`].join("\n");
+  const r: any = await aiRespond({ model: "openai/gpt-6-astra",
+    instructions: "Chat suddenly spiked during a live stream. Decide whether the ~35 s around it is a real clip-worthy moment, using the frames (visible pixels only), the chat text (laughter/shock/hype vs. spam, a poll, a giveaway or a raid) and the speech.\n" + MOMENT_RUBRIC + "\nReturn strict JSON {\"rating\": 1..10, \"reason\": short concrete Russian description of what happens (who/what/why it is funny or not), \"frames\": [{\"game\": string|null, \"activity\": \"gameplay\"|\"menu\"|\"chatting\"|\"unknown\", \"confidence\": 0..1}] one entry per frame in order}." + ctx.taste,
+    input: [{ role: "user", content: [{ type: "input_text", text }, ...frames.map((f) => ({ type: "input_image", image_url: `data:image/jpeg;base64,${f}`, detail: "low" }))] }] } as any, { task: "moment" });
+  let out: string | undefined = r?.output_text;
+  if (!out) for (const o of r?.output ?? []) for (const x of o?.content ?? []) if (x?.type === "output_text") out = x.text;
+  const m = out?.match(/\{[\s\S]*\}/); if (!m) throw new Error("moment: no JSON");
+  return normalizeMoment(JSON.parse(m[0]), frames.length);
 }

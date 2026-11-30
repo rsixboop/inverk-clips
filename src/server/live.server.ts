@@ -110,14 +110,17 @@ export async function twitchStep(m: Monitor, sampleMs: number): Promise<{ patch:
 
 const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
 
-async function persistWindows(db: Admin, m: Monitor, started: string | null, windows: Window[]) {
+async function persistWindows(db: Admin, m: Monitor, started: string | null, windows: Window[], events: ChatEvent[] = []) {
+  const { chatSample } = await import("@/lib/moment");
   for (const w of windows) {
+    // What chat typed at the peak (for the moment judge); kept in `detail` until the recorder writes its decision.
+    const sample = chatSample(events, w.peak);
     const row = { monitor_id: m.id, user_id: m.user_id, start_at: new Date(w.start).toISOString(), end_at: new Date(w.end).toISOString(), peak_at: new Date(w.peak).toISOString(),
       offset_s: started ? Math.max(0, (w.start - Date.parse(started)) / 1000) : null, score: w.score, chatters: w.chatters, emotes: w.emotes,
-      status: m.media_mode === "timestamp_only" ? "timestamp_only" : "awaiting_media", updated_at: new Date().toISOString() };
+      status: m.media_mode === "timestamp_only" ? "timestamp_only" : "awaiting_media", updated_at: new Date().toISOString(), ...(sample ? { detail: sample } : {}) };
     // Upsert on (monitor_id,start_at): a merged window only extends end/peak; never resets clip progress.
     const { data: existing } = await db.from("live_highlights").select("id,status").eq("monitor_id", m.id).eq("start_at", row.start_at).maybeSingle();
-    if (existing) await db.from("live_highlights").update({ end_at: row.end_at, peak_at: row.peak_at, score: row.score, chatters: row.chatters, emotes: row.emotes, updated_at: row.updated_at }).eq("id", existing.id).in("status", ["timestamp_only", "awaiting_media"]);
+    if (existing) await db.from("live_highlights").update({ end_at: row.end_at, peak_at: row.peak_at, score: row.score, chatters: row.chatters, emotes: row.emotes, updated_at: row.updated_at, ...(sample ? { detail: sample } : {}) }).eq("id", existing.id).in("status", ["timestamp_only", "awaiting_media"]);
     else await db.from("live_highlights").insert(row);
   }
 }
@@ -137,7 +140,7 @@ export async function advanceMonitor(db: Admin, id: string, sampleMs: number): P
     if (step.game) await recordTwitchGame(db, m, step.game).catch(() => undefined);
     const state: DetectorState = m.stats?.detector ?? emptyDetector();
     const windows = feed(state, step.events, Date.now(), step.continuous);
-    await persistWindows(db, m, (step.patch["stream_started_at"] as string | undefined) ?? m.stream_started_at, windows);
+    await persistWindows(db, m, (step.patch["stream_started_at"] as string | undefined) ?? m.stream_started_at, windows, step.events);
     patch = { observation: step.patch["observation"] ?? (step.patch["status"] === "live" ? "live" : step.patch["status"] === "offline" ? "offline" : "unknown"), observed_at: new Date().toISOString(), observation_error: null, poll_failures: 0, ...step.patch, stats: { ...m.stats, detector: state, last_batch: step.events.length, threshold: Math.round((Math.max(8, state.mean + 3 * Math.sqrt(state.var) + 2)) * 10) / 10 },
       messages_seen: m.messages_seen + step.events.length, last_poll_at: new Date().toISOString() };
   } catch (e) {

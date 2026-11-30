@@ -136,6 +136,18 @@ class Decide(unittest.TestCase):
         self.assertFalse(R.decide(10, 7, [{"activity": "gameplay", "confidence": 0.4}])[0])  # low-confidence vision, modest audio
         self.assertTrue(R.decide(10, 10, [])[0])                      # no vision: only a strong surge, disclosed
         self.assertFalse(R.decide(10, None, [])[0])
+        # 2.8: the server's whole-moment rating decides alone (also for just-chatting), but never below MIN_CHATTERS
+        chat = [{"activity": "chatting", "confidence": 0.9}] * 3
+        ok, why = R.decide(10, None, chat, {"keep": True, "rating": 8, "reason": "смешной ответ"}); self.assertTrue(ok); self.assertIn("8/10", why)
+        ok, why = R.decide(40, 15, g, {"keep": False, "rating": 4, "reason": "просто спам в чате"}); self.assertFalse(ok); self.assertIn("слабый момент", why)
+        self.assertFalse(R.decide(3, 15, g, {"keep": True, "rating": 9, "reason": "x"})[0])
+        self.assertTrue(R.decide(10, 1, g, {"error": "x"})[0])          # malformed moment -> old frame logic
+
+    def test_window_lines(self):
+        from speech_select import Utterance
+        R.speech["m"] = {"utts": [Utterance(90, 95, "до"), Utterance(101, 104, "смешно"), Utterance(140, 145, "после")]}
+        try: self.assertEqual(R.window_lines("m", 100, 130), [{"t": 1.0, "text": "смешно"}]); self.assertEqual(R.window_lines("none", 0, 1), [])
+        finally: R.speech.pop("m", None)
 
 class Handoff(unittest.TestCase):
     """Streamlink -> ffmpeg handoff: container sniffing, junk-prefix recovery, real Streamlink 8.6.3 args."""
@@ -187,7 +199,7 @@ class ClaimContract(unittest.TestCase):
         orig = (R.decide, R.window_audio, R.window_frames)
         try:
             R.window_audio = lambda *a: []; R.window_frames = lambda *a: []
-            R.decide = lambda c, s, sc: seen.setdefault("c", c) and (False, "x")
+            R.decide = lambda c, s, sc, m=None: seen.setdefault("c", c) and (False, "x")
             R.validate(h, [], 0, 40)
         finally: R.decide, R.window_audio, R.window_frames = orig
         self.assertEqual(seen["c"], 32)   # regression: was 0 (< 8) because the column was not projected

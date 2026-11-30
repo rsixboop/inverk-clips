@@ -6,8 +6,8 @@ import { ProviderError, providerFetch } from "./http";
 
 export const FAL_LLM_URL = "https://fal.run/openrouter/router/openai/v1/chat/completions";
 
-export type AiTask = "scene" | "event" | "dialogue" | "describe" | "plan" | "news" | "translate" | "benchmark" | "layout" | "caption" | "category" | "safety" | "whisper_live" | "whisper_clip";
-const VISION_TASKS: AiTask[] = ["scene", "event", "describe", "layout", "category", "safety"];
+export type AiTask = "scene" | "event" | "dialogue" | "describe" | "plan" | "news" | "translate" | "benchmark" | "layout" | "caption" | "category" | "safety" | "moment" | "whisper_live" | "whisper_clip";
+const VISION_TASKS: AiTask[] = ["scene", "event", "describe", "layout", "category", "safety", "moment"];
 
 /** OpenRouter list prices, USD per 1M tokens [input, output]; used only when the response carries no cost. */
 export const MODEL_PRICES: Record<string, [number, number]> = {

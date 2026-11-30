@@ -80,11 +80,28 @@ export async function handleWorker(request: Request): Promise<Response> {
     return Response.json({ ok: true });
   }
   if (body.action === "validate_frames") { // semantic check of a chat-spike candidate: real buffer frames → vision; never rate-limited scene log
-    const b = body as unknown as { monitor_id?: string; frames?: string[] };
-    const { data: mon } = await db.from("live_monitors").select("id").eq("id", String(b.monitor_id ?? "")).eq("user_id", uid).maybeSingle();
+    const b = body as unknown as { monitor_id?: string; frames?: string[]; highlight_id?: string; lines?: unknown[] };
+    const { data: mon } = await db.from("live_monitors").select("id,stats").eq("id", String(b.monitor_id ?? "")).eq("user_id", uid).maybeSingle();
     if (!mon) return Response.json({ error: "monitor not found" }, { status: 404 });
-    const { classifyFrame, MAX_FRAME_BYTES } = await import("@/server/live-vision.server");
+    const { classifyFrame, judgeMoment, MAX_FRAME_BYTES } = await import("@/server/live-vision.server");
     const frames = (Array.isArray(b.frames) ? b.frames : []).filter((f) => typeof f === "string" && f.length * 0.75 <= MAX_FRAME_BYTES).slice(0, 3);
+    // Recorder 2.8+: one rubric judge over frames + chat text + speech (quality bar, owner 2026-11-30). Older recorders
+    // keep the per-frame scene check below.
+    if (typeof b.highlight_id === "string" && frames.length) {
+      const { data: hl } = await db.from("live_highlights").select("id,detail,trigger").eq("id", b.highlight_id).eq("user_id", uid).eq("monitor_id", mon.id).maybeSingle();
+      if (hl) {
+        const lines = (Array.isArray(b.lines) ? b.lines : []).slice(0, 80).flatMap((l: any) => Number.isFinite(l?.t) && typeof l?.text === "string" ? [{ t: Number(l.t), text: l.text.slice(0, 300) }] : []);
+        const { CHAT_SAMPLE_PREFIX } = await import("@/lib/moment");
+        const chat = String(hl.detail ?? "").startsWith(CHAT_SAMPLE_PREFIX) ? String(hl.detail) : "";
+        const st = (mon.stats ?? {}) as { last_game?: string | null; scene?: { game?: string | null } };
+        try {
+          const taste = await (await import("@/server/ratings.server")).ownerTaste(db, uid).catch(() => "");
+          const v = await judgeMoment(frames, { chat, lines, game: st.scene?.game ?? st.last_game ?? null, taste });
+          if (v.keep) await db.from("live_highlights").update({ reason: `момент ${v.rating}/10: ${v.reason}`.slice(0, 300) }).eq("id", hl.id).is("reason", null);
+          return Response.json({ scenes: v.scenes, moment: { keep: v.keep, rating: v.rating, reason: v.reason } });
+        } catch (e) { return Response.json({ scenes: frames.map(() => ({ game: null, activity: "unavailable", confidence: 0, note: `moment: ${(e as Error).message.slice(0, 100)}` })) }); }
+      }
+    }
     const scenes = [];
     for (const f of frames) { try { scenes.push(await classifyFrame(f)); } catch (e) { scenes.push({ game: null, activity: "unavailable", confidence: 0, note: `vision: ${(e as Error).message.slice(0, 100)}` }); } }
     return Response.json({ scenes });

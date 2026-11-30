@@ -11,7 +11,7 @@ Windows: start inverk-recorder.bat (downloaded from Sources). Others: INVERK_URL
 """
 import base64, calendar, csv, getpass, glob, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
-VERSION = "2.7"
+VERSION = "2.8"
 SEG, PRE, POST = 10, 20, 15
 DRIFT_S = 4.0  # PTS-vs-mtime disagreement (s) that marks a timestamp discontinuity in a live segment
 KEEP_S = int(os.environ.get("INVERK_KEEP_SECONDS", "900"))
@@ -321,13 +321,18 @@ MIN_CHATTERS = int(os.environ.get("INVERK_MIN_CHATTERS", "8"))   # distinct chat
 MIN_SURGE_DB = float(os.environ.get("INVERK_MIN_SURGE_DB", "6"))  # peak loudness over the buildup baseline
 ROUTINE = {"menu", "chatting"}
 
-def decide(chatters, surge_db, scenes):
-    """(keep, reason). Chat breadth is required; then the footage itself must confirm: a confident routine scene
-    (menu/just chatting) at peak+reaction rejects, confident gameplay or a strong audio surge confirms. When vision is
-    unavailable it is said so and only a stronger audio surge can confirm - never a fake semantic confirmation."""
+def decide(chatters, surge_db, scenes, moment=None):
+    """(keep, reason). Chat breadth is required. Server 2.8+ sends `moment` - one AI rating of the whole moment (frames +
+    chat text + speech) on a strict 1-10 rubric; it decides alone (a funny just-chatting moment is not "routine").
+    Without it, the footage must confirm: a confident routine scene (menu/just chatting) at peak+reaction rejects,
+    confident gameplay or a strong audio surge confirms; with vision unavailable only a stronger surge can confirm."""
     why = [f"чат: {chatters} уникальных"]
     if chatters < MIN_CHATTERS: return False, f"пропущено — мало уникальных зрителей ({chatters} < {MIN_CHATTERS})"
     why.append("звук: нет данных" if surge_db is None else f"звук +{surge_db:.1f} дБ к разгону")
+    if isinstance(moment, dict) and isinstance(moment.get("keep"), bool):
+        r = moment.get("rating"); txt = sanitize(str(moment.get("reason") or ""))[:160]
+        head = f"ИИ {r}/10" if isinstance(r, (int, float)) else "ИИ"
+        return (True, f"выбрано — {head}: {txt}; " + "; ".join(why)) if moment["keep"] else (False, f"пропущено — слабый момент ({head}): {txt}")
     seen = [x for x in scenes if x.get("activity") not in (None, "unavailable", "unknown") and float(x.get("confidence") or 0) >= 0.7]
     if not seen:
         why.append("кадры: проверка недоступна" if not scenes or all(x.get("activity") == "unavailable" for x in scenes) else "кадры: неуверенно")
@@ -374,11 +379,17 @@ def validate(h, inp_args, seek, dur):
     spike = max(1.0, iso_ts(h["end_at"]) - iso_ts(h["start_at"]))
     lv = window_audio(inp_args, seek, dur)
     frames = window_frames(inp_args, seek, [PRE - 6, PRE + spike / 2, min(dur - 1, PRE + spike + 6)])  # buildup / action / reaction
-    scenes = []
+    scenes, moment = [], None
     if frames:
-        r = api("validate_frames", monitor_id=h["monitor_id"], frames=frames)
+        r = api("validate_frames", monitor_id=h["monitor_id"], frames=frames, highlight_id=h["id"], lines=window_lines(h["monitor_id"], iso_ts(h["start_at"]) - PRE, iso_ts(h["end_at"]) + POST))
         scenes = r.get("scenes") or [{"activity": "unavailable", "note": sanitize(str(r.get("error", "")))}]
-    return decide(chatters, surge(lv) if lv else None, scenes)
+        moment = r.get("moment")
+    return decide(chatters, surge(lv) if lv else None, scenes, moment)
+
+def window_lines(mid, t0, t1):
+    """Rolling-buffer transcript (only with --speech) overlapping [t0, t1], seconds from t0. Pure on `speech` state."""
+    utts = (speech.get(mid) or {}).get("utts") or []
+    return [{"t": round(u.start - t0, 1), "text": u.text[:300]} for u in utts if u.end >= t0 and u.start <= t1][:80]
 
 class Skipped(Exception): pass
 

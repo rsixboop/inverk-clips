@@ -22,15 +22,16 @@ export const feedList = createServerFn({ method: "POST" }).middleware([requireSu
     const ids = (jobs ?? []).map((j) => j.id);
     const { data: hls } = ids.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,reason").in("job_id", ids).eq("status", "done") : { data: [] };
     const hl = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
-    const { data: mons } = await db.from("live_monitors").select("id,channel_title,input").eq("user_id", uid);
+    const { data: mons } = await db.from("live_monitors").select("id,channel_title,input,archived_at").eq("user_id", uid);
     const mon = new Map((mons ?? []).map((m) => [m.id, m.channel_title || m.input]));
+    const archived = new Set((mons ?? []).filter((m) => m.archived_at).map((m) => m.id)); // removed streamers leave the feed
     const { getRatings } = await import("@/server/ratings.server");
     const ratings = await getRatings(db, uid, ids);
     const { data: packs } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", "pack:%").limit(3000);
     const packed = new Set((packs ?? []).map((p) => (p.settings as { src_job?: string }).src_job ?? ""));
     // Folder imports have no highlight; the feed is for stream moments only.
     const all: FeedItem[] = (jobs ?? []).flatMap((j) => {
-      const h = hl.get(j.id); if (!h) return [];
+      const h = hl.get(j.id); if (!h || archived.has(h.monitor_id as string)) return [];
       const cat = (j.plan as { category?: { name?: string | null } | null } | null)?.category?.name ?? null;
       return [{ id: j.id, channel: mon.get(h.monitor_id as string) ?? null, category: cat, reason: (h.reason as string | null) ?? null, trigger: (h.trigger as string | null) ?? null,
         score: h.score == null ? null : Number(h.score), chatters: (h.chatters as number | null) ?? null, at: j.finished_at ?? j.created_at,

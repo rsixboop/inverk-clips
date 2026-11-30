@@ -100,7 +100,10 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   const { data: packed } = await db.from("jobs").select("id,plan,caption,created_at,output_path").eq("user_id", uid).eq("route", "live").eq("status", "completed").not("plan->>packaged_from", "is", null).order("created_at", { ascending: false }).limit(300);
   const srcIds = (packed ?? []).map((j) => (j.plan as { packaged_from: string }).packaged_from);
   const { data: hls } = srcIds.length ? await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at,reason").in("job_id", srcIds).eq("status", "done") : { data: [] }; // "unavailable" = fragment or withdrawn
-  const hlBy = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
+  // Removed (archived) streamers are never posted (owner removed xQc 2026-11-30).
+  const { data: gone } = await db.from("live_monitors").select("id").eq("user_id", uid).not("archived_at", "is", null);
+  const archived = new Set((gone ?? []).map((m) => m.id as string));
+  const hlBy = new Map((hls ?? []).filter((h) => !archived.has(h.monitor_id as string)).map((h) => [h.job_id as string, h]));
   const { getRatings } = await import("./ratings.server");
   const ratings = await getRatings(db, uid, srcIds);
   // Only post packages rendered with the current design / owner style; outdated ones are re-rendered first.
@@ -273,15 +276,18 @@ async function topUpPacks(db: Db, uid: string, s: AutopostSettings, deficits: Re
     const rule = s.accounts[account]!;
     let hq = db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at").eq("user_id", uid).eq("status", "done").gte("created_at", since).not("job_id", "is", null).limit(300);
     if (rule.monitors.length) hq = hq.in("monitor_id", rule.monitors);
-    const { data: raw } = await hq;
-    const ids = (raw ?? []).map((r) => r.job_id as string);
+    const { data: rawAll } = await hq;
+    const { data: gone } = await db.from("live_monitors").select("id").eq("user_id", uid).not("archived_at", "is", null);
+    const archived = new Set((gone ?? []).map((m) => m.id as string));
+    const raw = (rawAll ?? []).filter((r) => !archived.has(r.monitor_id as string));
+    const ids = raw.map((r) => r.job_id as string);
     const { data: rawJobs } = ids.length ? await db.from("jobs").select("id,plan").in("id", ids) : { data: [] };
     const catOf = new Map((rawJobs ?? []).map((j) => [j.id, ((j.plan as { category?: { id?: string | null } | null } | null)?.category?.id) ?? null]));
     const { getRatings } = await import("./ratings.server");
     const rated = await getRatings(db, uid, ids);
     const { audience: loadAudience, streamerFactor } = await import("./audience.server");
     const aud = await loadAudience(db, uid).catch(() => null);
-    const cands = ((raw ?? []) as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id) && fitsAccount(rule, { category: catOf.get(c.job_id) ?? null, monitor_id: c.monitor_id }))
+    const cands = (raw as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id) && fitsAccount(rule, { category: catOf.get(c.job_id) ?? null, monitor_id: c.monitor_id }))
       .flatMap((c) => { const r = ratedRank(rankScore(c), rated.get(c.job_id)?.v); return r === null ? [] : [{ c, r: r * streamerFactor(aud, c.monitor_id) }]; })
       .sort((a, b) => b.r - a.r).slice(0, n + 1).map((x) => x.c);
     for (const c of cands) {
