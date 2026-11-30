@@ -1,6 +1,6 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
-import { LayoutDashboard, Film, Flame, Palette, Radio, Clapperboard, Newspaper, Send, Settings, LogOut, MoreHorizontal, type LucideIcon } from "lucide-react";
+import { LayoutDashboard, BarChart3, Film, Flame, Palette, Radio, Clapperboard, Newspaper, Send, Settings, LogOut, MoreHorizontal, type LucideIcon } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { supabase } from "@/integrations/supabase/client";
 import { useJobs } from "@/hooks/use-jobs";
@@ -10,12 +10,13 @@ import { STATUS } from "@/lib/job-meta";
 import { Pill } from "@/components/layout/Page";
 import { cn } from "@/lib/utils";
 
-type To = "/" | "/library" | "/sources" | "/queue" | "/news" | "/control" | "/settings";
+type To = "/" | "/analytics" | "/feed" | "/library" | "/sources" | "/queue" | "/news" | "/control" | "/style" | "/settings";
 type NavItem = { to: To; label: string; icon: LucideIcon; hint: string };
 /** Grouped by what the owner does: watch the pipeline, then publish, then configure. */
 const GROUPS: { title: string; items: NavItem[] }[] = [
   { title: "Работа", items: [
     { to: "/", label: "Обзор", icon: LayoutDashboard, hint: "Что происходит сейчас" },
+    { to: "/analytics", label: "Аналитика", icon: BarChart3, hint: "Воронка, просмотры, стримеры, затраты" },
     { to: "/feed", label: "Лента", icon: Flame, hint: "Листать клипы и ставить 👍/👎" },
     { to: "/library", label: "Клипы", icon: Film, hint: "Все готовые MP4" },
     { to: "/sources", label: "Эфиры", icon: Radio, hint: "Каналы, моменты, записи" },
