@@ -11,8 +11,9 @@ Windows: start inverk-recorder.bat (downloaded from Sources). Others: INVERK_URL
 """
 import base64, calendar, csv, getpass, glob, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
-VERSION = "2.6"
+VERSION = "2.7"
 SEG, PRE, POST = 10, 20, 15
+DRIFT_S = 4.0  # PTS-vs-mtime disagreement (s) that marks a timestamp discontinuity in a live segment
 KEEP_S = int(os.environ.get("INVERK_KEEP_SECONDS", "900"))
 IS_WIN = os.name == "nt"
 NOWIN = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW: child consoles never pop up
@@ -99,10 +100,20 @@ def read_index(session_dir):
     except Exception:
         if not os.path.isfile(first): return []
         # The first segment's last write is its end on the wall clock; ffmpeg's CSV times are stream time.
-        anchor = {"wall": os.path.getmtime(first) - (float(rows[0][2]) - float(rows[0][1])), "pts": float(rows[0][1])}
+        anchor = {"wall": os.path.getmtime(first) - (float(rows[0][2]) - float(rows[0][1])), "pts": float(rows[0][1]), "src": "mtime"}
         with open(meta, "w") as f: json.dump(anchor, f)
     w = lambda t: anchor["wall"] + float(t) - anchor["pts"]
-    return [(os.path.join(session_dir, r[0]), w(r[1]), w(r[2])) for r in rows]
+    out = []
+    for r in rows:
+        path = os.path.join(session_dir, r[0]); a, b = w(r[1]), w(r[2])
+        if anchor.get("src") == "mtime" and os.path.isfile(path):
+            # Live capture: stream timestamps jump on Twitch discontinuities (ads, encoder restarts), which shifted
+            # whole windows (few-second "fragments", "no media before this moment"). A segment's file is closed in
+            # real time, so its mtime is the true wall end; trust it whenever the PTS mapping drifts.
+            m = os.path.getmtime(path); dur = min(max(float(r[2]) - float(r[1]), 0.2), SEG * 1.5)
+            if abs(b - m) > DRIFT_S or (b - a) > SEG * 1.5: a, b = m - dur, m
+        out.append((path, a, b))
+    return out
 
 def all_segments(mid):
     out = []
@@ -183,7 +194,9 @@ def ffmpeg_segment_cmd(fmt):
 
 def streamlink_cmd(url):
     # --ffmpeg-fout mpegts: when Streamlink must mux separate audio/video it would otherwise emit matroska.
-    return [STREAMLINK, "--stdout", "--loglevel", "info", "--hls-live-edge", "3", "--stream-segment-attempts", "5",
+    # --twitch-disable-ads: ad breaks splice in foreign segments and timestamp jumps that broke the buffer clock.
+    ads = ["--twitch-disable-ads"] if "twitch.tv" in url else []
+    return [STREAMLINK, "--stdout", "--loglevel", "info", "--hls-live-edge", "3", "--stream-segment-attempts", "5", *ads,
             "--ffmpeg-ffmpeg", FFMPEG, "--ffmpeg-fout", "mpegts", url, "best"]
 
 class Session:
