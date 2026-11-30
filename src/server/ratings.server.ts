@@ -45,7 +45,9 @@ let tasteCache: { uid: string; at: number; text: string } | null = null;
 export async function ownerTaste(db: Db, uid: string): Promise<string> {
   if (tasteCache && tasteCache.uid === uid && Date.now() - tasteCache.at < 10 * 60_000) return tasteCache.text;
   const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", `${RATING_KEY}%`).order("updated_at", { ascending: false }).limit(60);
-  const text = tasteBlock((data ?? []).map((r) => r.settings as Rating));
+  const { audience, audienceTaste } = await import("./audience.server");
+  const viewers = await audience(db, uid).then(audienceTaste).catch(() => "");
+  const text = tasteBlock((data ?? []).map((r) => r.settings as Rating)) + viewers;
   tasteCache = { uid, at: Date.now(), text };
   return text;
 }

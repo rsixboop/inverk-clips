@@ -112,6 +112,9 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   ]);
   const packOf = new Map((packRows ?? []).map((r) => [r.provider.slice(5), r.settings as { state?: string; design?: number; style_at?: string | null; brand_font?: boolean }]));
   const fontsNow = (agentRow?.info as { fonts?: boolean } | null)?.fonts === true;
+  // Audience feedback (real TikTok views) softly re-weights streamers once enough posts have settled.
+  const { audience: loadAudience, streamerFactor } = await import("./audience.server");
+  const aud = await loadAudience(db, uid).catch(() => null);
   const repack: string[] = [];
   const pool = (packed ?? []).flatMap((j) => {
     const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
@@ -122,7 +125,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
     const rank = ratedRank(rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), ratings.get(src)?.v);
     if (rank === null) return []; // owner 👎 in the feed
-    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank, reason: h.reason as string | null }];
+    return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank: rank * streamerFactor(aud, h.monitor_id as string), reason: h.reason as string | null }];
   }).sort((a, b) => b.rank - a.rank);
   for (const src of repack.slice(0, MAX_REPACKS)) { try { await requestPack(uid, src); } catch { /* source gone */ } }
 
@@ -276,8 +279,10 @@ async function topUpPacks(db: Db, uid: string, s: AutopostSettings, deficits: Re
     const catOf = new Map((rawJobs ?? []).map((j) => [j.id, ((j.plan as { category?: { id?: string | null } | null } | null)?.category?.id) ?? null]));
     const { getRatings } = await import("./ratings.server");
     const rated = await getRatings(db, uid, ids);
+    const { audience: loadAudience, streamerFactor } = await import("./audience.server");
+    const aud = await loadAudience(db, uid).catch(() => null);
     const cands = ((raw ?? []) as RawCandidate[]).filter((c) => !packedSrc.has(c.job_id) && fitsAccount(rule, { category: catOf.get(c.job_id) ?? null, monitor_id: c.monitor_id }))
-      .flatMap((c) => { const r = ratedRank(rankScore(c), rated.get(c.job_id)?.v); return r === null ? [] : [{ c, r }]; })
+      .flatMap((c) => { const r = ratedRank(rankScore(c), rated.get(c.job_id)?.v); return r === null ? [] : [{ c, r: r * streamerFactor(aud, c.monitor_id) }]; })
       .sort((a, b) => b.r - a.r).slice(0, n + 1).map((x) => x.c);
     for (const c of cands) {
       if (done >= s.max_auto_packs_per_day) break;
