@@ -54,3 +54,11 @@ export function chatSample(events: { ts: number; text?: string | undefined }[], 
   return out.length ? `чат: ${out.join(" | ")}`.slice(0, 290) : "";
 }
 export const CHAT_SAMPLE_PREFIX = "чат: ";
+
+/** Chat floods with greetings in the first minutes of a stream, and the recorder has no buffer yet then (those spikes
+ *  were most of the remaining "Нет записи до этого момента" losses after recorder 2.7). Such windows are not moments. */
+export const STREAM_WARMUP_MS = 3 * 60_000;
+export function inStreamWarmup(windowStart: number, streamStartedAt: string | null): boolean {
+  const s = streamStartedAt ? Date.parse(streamStartedAt) : NaN;
+  return Number.isFinite(s) && windowStart >= s - 60_000 && windowStart < s + STREAM_WARMUP_MS;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatSample, normalizeMoment, rating01 } from "@/lib/moment";
+import { chatSample, inStreamWarmup, normalizeMoment, rating01 } from "@/lib/moment";
 import { normalizeSpeechJudge } from "@/lib/speech-judge";
 
 describe("moment quality bar", () => {
@@ -19,5 +19,9 @@ describe("moment quality bar", () => {
     const ev = [{ ts: 0, text: "раньше" }, { ts: 10_000, text: "КЕК" }, { ts: 11_000, text: "кек" }, { ts: 15_000, text: "ахахах" }, { ts: 60_000, text: "позже" }];
     expect(chatSample(ev, 10_000)).toBe("чат: КЕК | ахахах");
     expect(chatSample([], 0)).toBe("");
+  });
+  it("ignores the stream-start greeting flood", () => {
+    const st = "2026-11-30T11:49:24Z", t = Date.parse(st);
+    expect(inStreamWarmup(t + 16_000, st)).toBe(true); expect(inStreamWarmup(t + 4 * 60_000, st)).toBe(false); expect(inStreamWarmup(t, null)).toBe(false);
   });
 });

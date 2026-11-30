@@ -111,8 +111,9 @@ export async function twitchStep(m: Monitor, sampleMs: number): Promise<{ patch:
 const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
 
 async function persistWindows(db: Admin, m: Monitor, started: string | null, windows: Window[], events: ChatEvent[] = []) {
-  const { chatSample } = await import("@/lib/moment");
+  const { chatSample, inStreamWarmup } = await import("@/lib/moment");
   for (const w of windows) {
+    if (inStreamWarmup(w.start, started)) continue; // stream-start greetings, and no recording yet
     // What chat typed at the peak (for the moment judge); kept in `detail` until the recorder writes its decision.
     const sample = chatSample(events, w.peak);
     const row = { monitor_id: m.id, user_id: m.user_id, start_at: new Date(w.start).toISOString(), end_at: new Date(w.end).toISOString(), peak_at: new Date(w.peak).toISOString(),
