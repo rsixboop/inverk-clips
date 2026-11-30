@@ -179,7 +179,7 @@ async function step(db: Db, r: Row) {
       user_id: uid, idempotency_key: `pack:${job.id}`, mode: "link", route: "live", audio_mode: "original", status: "completed", stage: "done",
       prompt: `Упаковка · ${job.prompt}`.slice(0, 2000), caption: job.caption, target_seconds: job.target_seconds,
       output_path: s.out_path, output_mime: "video/mp4", output_bytes: file.size, finished_at: new Date().toISOString(), workflow_version: 2,
-      plan: { title: plan.title ?? "Клип", live: plan.live ?? null, category: plan.category ?? null, packaged_from: job.id, pack: { layout: s.layout, src_kind: s.src_kind, captions: (s.words ?? []).length, attempt: s.attempt, render: s.result } } as never,
+      plan: { title: plan.title ?? "Клип", live: plan.live ?? null, category: plan.category ?? null, packaged_from: job.id, pack: { layout: s.layout, src_kind: s.src_kind, captions: (s.words ?? []).length, attempt: s.attempt, render: s.result, duration: info.durationS ?? null } } as never,
     }, { onConflict: "user_id,idempotency_key" }).select("id").single();
     return save(db, r, { ...s, state: "done", out_job: out?.id, words: undefined });
   }

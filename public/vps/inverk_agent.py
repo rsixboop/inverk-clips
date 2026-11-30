@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.9"
+VERSION = "1.10"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -238,7 +238,14 @@ def gql(c, query, variables=None, timeout=30):
 Q_ORGS = "query { account { organizations { id } } }"
 Q_CHANNELS = "query Ch($id: OrganizationId!) { channels(input: {organizationId: $id}) { id name service isDisconnected isLocked isQueuePaused } }"
 # Introspection only to discover whether Buffer exposes an audience/follower number on Channel; never guessed into the main query.
-Q_CHANNEL_FIELDS = "query { __type(name: \"Channel\") { fields { name type { kind name ofType { kind name } } } } }"
+Q_CHANNEL_FIELDS = "query { __type(name: \"Channel\") { fields { name type { kind name ofType { kind name } } } } va: __type(name: \"VideoAssetInput\") { inputFields { name } } vm: __type(name: \"VideoMetadataInput\") { inputFields { name } } }"
+FIELDS_V = 2  # bump to re-run the daily schema discovery right after an update
+
+def thumb_supported(d):
+    """Buffer video cover (metadata.thumbnailOffset, ms) is used only when introspection shows the input exists, so a
+    schema change can never turn a submission into an ambiguous failure."""
+    names = lambda k: {f.get("name") for f in ((d or {}).get(k) or {}).get("inputFields") or []}
+    return "metadata" in names("va") and "thumbnailOffset" in names("vm")
 FOLLOWER_FIELD = re.compile(r"^(followers?(Count)?|followerCount|audience(Size|Count)?|fanCount|subscribers?(Count)?)$", re.I)
 def follower_field(fields):
     for f in fields or []:
@@ -277,11 +284,11 @@ def mirror_buffer(c, tok):
         orgs = b.get("orgs") if now - b.get("orgs_at", 0) < 86400 else None
         if not orgs:
             orgs = [o["id"] for o in gql(c, Q_ORGS)["account"]["organizations"]]; b = load_buf(); b.update({"orgs": orgs, "orgs_at": now}); save_buf(b)
-        if now - b.get("fields_at", 0) >= 86400:
-            try: ff = follower_field(((gql(c, Q_CHANNEL_FIELDS) or {}).get("__type") or {}).get("fields"))
+        if now - b.get("fields_at", 0) >= 86400 or b.get("fields_v") != FIELDS_V:
+            try: d = gql(c, Q_CHANNEL_FIELDS) or {}; ff = follower_field((d.get("__type") or {}).get("fields")); th = thumb_supported(d)
             except BufferRateLimited: raise
-            except Exception: ff = None
-            b = load_buf(); b.update({"follower_field": ff, "fields_at": now}); save_buf(b)
+            except Exception: ff, th = None, False
+            b = load_buf(); b.update({"follower_field": ff, "thumb_ok": th, "fields_at": now, "fields_v": FIELDS_V}); save_buf(b)
         ff = b.get("follower_field")
         # Metrics are retried once a day after a scope/permission refusal instead of costing a second request on every refresh.
         metrics_ok = not b.get("metrics_note") or now - b.get("metrics_at", 0) >= 86400
@@ -332,6 +339,10 @@ def op_buffer_draft(c, a, cmd_id, st):
     sub[cmd_id] = time.time(); save_state(st)
     inp = {"channelId": a["channel_id"], "text": a["text"], "schedulingType": "automatic", "mode": "addToQueue",
            "saveToDraft": True, "assets": [{"video": {"url": a["video_url"]}}]}
+    th = a.get("thumbnail_offset_ms")
+    if load_buf().get("thumb_ok") and isinstance(th, int) and not isinstance(th, bool) and 0 < th <= 600000:
+        inp["assets"][0]["video"]["metadata"] = {"thumbnailOffset": th}  # TikTok cover frame
+    else: th = None
     if a.get("mode") == "publish": inp.update({"mode": "shareNow", "saveToDraft": False})
     elif a.get("mode") == "schedule": inp.update({"mode": "customScheduled", "saveToDraft": False, "dueAt": a["due_at"]})
     elif a.get("mode") == "queue": inp.update({"mode": "addToQueue", "saveToDraft": False})  # Buffer picks its next posting slot
@@ -344,7 +355,7 @@ def op_buffer_draft(c, a, cmd_id, st):
     except Exception as e: raise RuntimeError(f"ambiguous: {type(e).__name__}; check Buffer drafts before retrying") from None
     r = data["createPost"]
     if r.get("message"): sub.pop(cmd_id, None); save_state(st); raise RuntimeError("Buffer: " + r["message"][:200])  # definite rejection
-    return {"post_id": r["post"]["id"], "draft": inp["saveToDraft"], "submission": a.get("mode", "draft"), "publication_confirmed": False}
+    return {"post_id": r["post"]["id"], "draft": inp["saveToDraft"], "submission": a.get("mode", "draft"), "publication_confirmed": False, "thumbnail_offset_ms": th}
 
 def op_ready_post(c, a, cmd_id, st):
     if a.get("authorized_channel_id") != a.get("channel_id") or a.get("mode") not in ("draft", "schedule", "publish", "queue"):

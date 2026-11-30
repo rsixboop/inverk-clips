@@ -12,6 +12,7 @@ export const tiktokPostSchema = z.object({
   agent_id: z.string().uuid(), job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/),
   authorized_channel_id: z.string(), text: z.string().min(1).max(2200),
   mode: z.enum(["draft", "schedule", "publish", "queue"]), due_at: z.string().datetime().optional(),
+  thumbnail_offset_ms: z.number().int().min(0).max(600_000).optional(), // TikTok cover frame (agent 1.10+, Buffer video metadata.thumbnailOffset)
 }).strict().superRefine((a, ctx) => {
   if (a.authorized_channel_id !== a.channel_id) ctx.addIssue({ code: "custom", message: "Подтвердите выбранный аккаунт" });
   if (a.mode === "schedule" && (!a.due_at || Date.parse(a.due_at) <= Date.now())) ctx.addIssue({ code: "custom", message: "Нужно будущее время UTC" });
@@ -31,7 +32,7 @@ export const VPS_OPS = {
   "buffer.check_post": z.object({ post_id: z.string().regex(/^[a-f0-9]{24}$/) }).strict(),
   // Explicit user click only; Buffer saves it as a draft (saveToDraft), never publishes.
   "buffer.create_draft": z.object({ channel_id: z.string().regex(/^[a-f0-9]{24}$/), text: z.string().min(1).max(2200), video_url: z.string().max(1000).regex(/^https:\/\/[^\s]+$/, "Нужна HTTPS ссылка на видео") }).strict(),
-  "buffer.ready_post": z.object({ job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/), authorized_channel_id: z.string(), text: z.string().min(1).max(2200), video_url: z.string().url().startsWith("https://"), mode: z.enum(["draft", "schedule", "publish", "queue"]), due_at: z.string().datetime().optional() }).strict().refine((a) => a.channel_id === a.authorized_channel_id && (a.mode === "schedule" ? !!a.due_at && Date.parse(a.due_at) > Date.now() : !a.due_at), "Нужно подтверждение аккаунта и корректное время"),
+  "buffer.ready_post": z.object({ job_id: z.string().uuid(), channel_id: z.string().regex(/^[a-f0-9]{24}$/), authorized_channel_id: z.string(), text: z.string().min(1).max(2200), video_url: z.string().url().startsWith("https://"), mode: z.enum(["draft", "schedule", "publish", "queue"]), due_at: z.string().datetime().optional(), thumbnail_offset_ms: z.number().int().min(0).max(600_000).optional() }).strict().refine((a) => a.channel_id === a.authorized_channel_id && (a.mode === "schedule" ? !!a.due_at && Date.parse(a.due_at) > Date.now() : !a.due_at), "Нужно подтверждение аккаунта и корректное время"),
   // Packaging render (server-built args only): signed storage URLs, normalized layout boxes, ASS captions.
   "pack.render": z.object({
     src_url: z.string().max(3000).regex(/^https:\/\/\S+$/), upload_url: z.string().max(3000).regex(/^https:\/\/\S+$/),

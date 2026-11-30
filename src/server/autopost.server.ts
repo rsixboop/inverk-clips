@@ -202,8 +202,9 @@ async function submitOne(db: Db, uid: string, agentId: string, account: string, 
   await db.from("jobs").update({ caption }).eq("id", pick.job_id).eq("user_id", uid);
   try {
     const { bufferOperation } = await import("./tiktok-buffer.server");
+    const thumb = await coverOffsetMs(db, uid, pick.job_id).catch(() => null);
     const r = await bufferOperation(uid, "tiktokPost", { agent_id: agentId, job_id: pick.job_id, channel_id: account, authorized_channel_id: account, text: caption,
-      mode: rule.mode, ...(rule.mode === "schedule" && slot ? { due_at: slot.toISOString() } : {}) }) as { command_id?: string };
+      mode: rule.mode, ...(rule.mode === "schedule" && slot ? { due_at: slot.toISOString() } : {}), ...(thumb != null ? { thumbnail_offset_ms: thumb } : {}) }) as { command_id?: string };
     await db.from("provider_configs").update({ settings: { ...base, state: "submitted", cmd_id: r.command_id, caption } as never, updated_at: new Date().toISOString() }).eq("user_id", uid).eq("provider", key);
     return `@${name}: ${rule.mode === "queue" ? "в очередь Buffer" : rule.mode === "schedule" && slot ? `на ${slot.toISOString().slice(11, 16)} UTC` : "черновик"}`;
   } catch (e) {
@@ -211,6 +212,25 @@ async function submitOne(db: Db, uid: string, agentId: string, account: string, 
     await db.from("provider_configs").delete().eq("user_id", uid).eq("provider", key);
     return `@${name}: ${(e as Error).message.slice(0, 120)}`;
   }
+}
+
+/** TikTok cover: the contact-sheet tile the safety check picked, as a time in the finished package (ms). */
+async function coverOffsetMs(db: Db, uid: string, jobId: string): Promise<number | null> {
+  const { getSafety, coverFresh } = await import("./safety.server");
+  const { data: job } = await db.from("jobs").select("output_path,plan,finished_at").eq("id", jobId).eq("user_id", uid).maybeSingle();
+  const v = await getSafety(db, uid, jobId);
+  if (!coverFresh(v, job?.finished_at ?? null)) return null;
+  const cover = v.cover;
+  const plan = (job?.plan ?? {}) as { pack?: Record<string, unknown> };
+  let dur = Number(plan.pack?.["duration"]);
+  if (!(dur > 0) && job?.output_path) { // packages from before durations were stored: read it once from the MP4
+    const { data: file } = await db.storage.from("outputs").download(job.output_path);
+    const { inspectMp4 } = await import("@/lib/mp4-inspect");
+    dur = file && file.size < 200 * 1048576 ? Number(inspectMp4(new Uint8Array(await file.arrayBuffer())).durationS) : NaN;
+    if (dur > 0) await db.from("jobs").update({ plan: { ...plan, pack: { ...(plan.pack ?? {}), duration: dur } } as never }).eq("id", jobId).eq("user_id", uid);
+  }
+  const { thumbnailOffsetMs } = await import("@/lib/poster");
+  return dur > 0 ? thumbnailOffsetMs(cover, dur) : null;
 }
 
 const CAPTION_PROMPT = `You write TikTok captions in Russian for short clips cut from live streams (games, reactions, banter).

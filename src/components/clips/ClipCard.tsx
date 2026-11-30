@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getClipPoster } from "@/lib/poster.functions";
+import { tileStyle } from "@/lib/poster";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Download, Copy, Play, Radio, FolderOpen, Clapperboard, MessageSquare, Mic, Wand2 } from "lucide-react";
@@ -39,11 +42,12 @@ export function ClipCard({ clip, pack, onPack, categories }: { clip: Clip; pack?
     <article className="panel flex flex-col overflow-hidden">
       <div className="relative aspect-[9/16] bg-sidebar">
         {url ? <video src={url} controls autoPlay playsInline className="h-full w-full object-contain" /> : (
-          <button onClick={play} disabled={loading} className="group flex h-full w-full flex-col items-center justify-center gap-3 p-4 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-primary/15 text-primary transition-transform group-hover:scale-110">
+          <button onClick={play} disabled={loading} className="group relative flex h-full w-full flex-col items-center justify-center gap-3 overflow-hidden p-4 text-center">
+            <Poster jobId={j.id} />
+            <span className="relative flex h-12 w-12 items-center justify-center rounded-full bg-black/45 text-primary ring-1 ring-primary/40 backdrop-blur-sm transition-transform group-hover:scale-110">
               {loading ? <span className="pulse-dot h-2.5 w-2.5 rounded-full bg-primary" /> : <Play className="h-5 w-5 translate-x-0.5" />}
             </span>
-            <span className="line-clamp-3 text-xs text-muted-foreground">{clip.reason ?? clip.title}</span>
+            <span className="absolute inset-x-0 bottom-0 line-clamp-3 bg-gradient-to-t from-black/85 via-black/55 to-transparent px-3 pb-2.5 pt-8 text-xs text-white/85">{clip.reason ?? clip.title}</span>
           </button>
         )}
         <div className="pointer-events-none absolute left-2 top-2 flex gap-1">
@@ -76,5 +80,26 @@ export function ClipCard({ clip, pack, onPack, categories }: { clip: Clip; pack?
         </div>
       </div>
     </article>
+  );
+}
+
+/** Cover frame, requested only once the card scrolls into view (a long library grid stays cheap). */
+function Poster({ jobId }: { jobId: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [seen, setSeen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const el = ref.current; if (!el || seen) return;
+    const io = new IntersectionObserver((e) => { if (e.some((x) => x.isIntersecting)) { setSeen(true); io.disconnect(); } }, { rootMargin: "200px" });
+    io.observe(el); return () => io.disconnect();
+  }, [seen]);
+  const get = useServerFn(getClipPoster);
+  const { data } = useQuery({ queryKey: ["poster", jobId], queryFn: () => get({ data: { jobId } }), enabled: seen, staleTime: 50 * 60_000, gcTime: 60 * 60_000, retry: false });
+  const style = data && !failed ? (data.kind === "sheet" ? { backgroundImage: `url("${data.url}")`, ...tileStyle(data.tile) } : { backgroundImage: `url("${data.url}")`, backgroundSize: "cover", backgroundPosition: "center" }) : undefined;
+  return (
+    <div ref={ref} aria-hidden className="absolute inset-0">
+      {data && !failed && <img src={data.url} alt="" className="hidden" onError={() => setFailed(true)} />}
+      {style && <div className="absolute inset-0 bg-no-repeat transition-opacity duration-300" style={style} />}
+    </div>
   );
 }

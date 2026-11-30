@@ -27,6 +27,14 @@ class TikTok(unittest.TestCase):
                 r = A.op_ready_post({}, {**self.args, "mode": mode, "due_at": "2099-01-01T00:00:00Z"}, mode, {"done": {}})
             self.assertEqual(inputs[0]["mode"], expected); self.assertEqual(inputs[0]["saveToDraft"], mode == "draft")
             self.assertFalse(r["publication_confirmed"])
+    def test_cover_offset_only_when_schema_supports_it(self):
+        self.assertTrue(A.thumb_supported({"va": {"inputFields": [{"name": "url"}, {"name": "metadata"}]}, "vm": {"inputFields": [{"name": "thumbnailOffset"}]}}))
+        self.assertFalse(A.thumb_supported({"va": {"inputFields": [{"name": "url"}]}, "vm": None}))
+        for ok, expect in [(True, {"thumbnailOffset": 4200}), (False, None)]:
+            b = A.load_buf(); b["thumb_ok"] = ok; A.save_buf(b); inputs = []
+            with patch.object(A, "gql", side_effect=lambda c, q, v=None, timeout=30: inputs.append(v["input"]) or {"createPost": {"post": {"id": "p1"}}}):
+                r = A.op_buffer_draft({}, {**self.args, "mode": "queue", "thumbnail_offset_ms": 4200}, f"c{ok}", {"done": {}})
+            self.assertEqual(inputs[0]["assets"][0]["video"].get("metadata"), expect); self.assertEqual(r["thumbnail_offset_ms"], 4200 if ok else None)
     def test_timeout_barrier_survives_restart(self):
         with patch.object(A, "gql", side_effect=TimeoutError):
             with self.assertRaisesRegex(RuntimeError, "ambiguous"): A.op_buffer_draft({}, self.args, "timeout", {"done": {}})
