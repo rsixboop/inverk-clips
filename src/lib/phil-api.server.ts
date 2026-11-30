@@ -37,6 +37,10 @@ export async function philApi(request:Request) {
       return reply(200,{request_key:key,state,result});
     }catch(e){return reply(400,{error:e instanceof Error?e.message:"Recorder operation failed"});}
   }
+  if (body.operation === "health.report") {
+    try { const { healthReport } = await import("@/server/health.server"); return reply(200, { state: "done", result: await healthReport(owner) }); }
+    catch (e) { return reply(503, { error: e instanceof Error ? e.message : "Health report unavailable" }); }
+  }
   if (body.operation === "categories.list" || body.operation === "twitch.suggest") {
     try {
       if (body.operation === "categories.list") { const { getCategories } = await import("@/server/categorize.server"); return reply(200, { state: "done", result: await getCategories(owner) }); }

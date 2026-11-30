@@ -19,7 +19,7 @@ export const MODEL_PRICES: Record<string, [number, number]> = {
 export const MODEL_CHOICES = Object.keys(MODEL_PRICES);
 export const AI_DEFAULTS = { vision_model: "google/gemini-3.1-flash-lite", text_model: "google/gemini-3-flash-preview", daily_cap_usd: 2 };
 
-export type AiSettings = typeof AI_DEFAULTS & { day?: string; spent_usd?: number; calls?: number; by_task?: Record<string, { calls: number; usd: number }> };
+export type AiSettings = typeof AI_DEFAULTS & { day?: string; spent_usd?: number; calls?: number; by_task?: Record<string, { calls: number; usd: number }>; prev?: { day?: string; spent_usd?: number; calls?: number } };
 type Part = { type: "input_text"; text: string } | { type: "input_image"; image_url: string; detail?: string };
 export type ResponsesLikeRequest = {
   model?: string; instructions?: string;
@@ -51,7 +51,8 @@ export async function getAiSettings(userId?: string): Promise<{ owner: string | 
   const db = await admin();
   const { data } = await db.from("provider_configs").select("settings").eq("user_id", owner).eq("provider", "ai").maybeSingle();
   const s = { ...AI_DEFAULTS, ...((data?.settings ?? {}) as Partial<AiSettings>) } as AiSettings;
-  if (s.day !== today()) Object.assign(s, { day: today(), spent_usd: 0, calls: 0, by_task: {} });
+  // New day: keep yesterday's totals for the owner's morning digest.
+  if (s.day !== today()) Object.assign(s, { prev: s.day ? { day: s.day, spent_usd: s.spent_usd ?? 0, calls: s.calls ?? 0 } : (s as { prev?: unknown }).prev, day: today(), spent_usd: 0, calls: 0, by_task: {} });
   return { owner, s };
 }
 
