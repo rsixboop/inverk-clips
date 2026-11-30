@@ -185,12 +185,12 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");
 }
 
-async function submitOne(db: Db, uid: string, agentId: string, account: string, name: string, rule: AutopostSettings["accounts"][string], pick: { job_id: string; src: string; monitor_id: string; reason: string | null }, slot: Date | null): Promise<string> {
+async function submitOne(db: Db, uid: string, agentId: string, account: string, name: string, rule: AutopostSettings["accounts"][string], pick: { job_id: string; src: string; monitor_id: string; reason: string | null; category?: string | null | undefined }, slot: Date | null): Promise<string> {
   const key = `${LEDGER}${pick.job_id}`; const at = new Date().toISOString();
   const base: LedgerRow = { job_id: pick.job_id, src_job: pick.src, account, due_at: slot ? slot.toISOString() : null, mode: rule.mode, state: "submitting", at };
   // Barrier: the unique (user, provider) row makes a second run/account unable to take the same clip.
   // Caption first (slow AI call), so the barrier→command window stays short if the Worker is cut off.
-  const caption = await makeCaption(db, uid, pick, rule.hashtags);
+  const caption = await makeCaption(db, uid, { ...pick, category: pick.category ?? null }, rule.hashtags);
   const { error: dup } = await db.from("provider_configs").insert({ user_id: uid, provider: key, settings: base as never });
   if (dup) return `@${name}: клип уже занят`;
   await db.from("jobs").update({ caption }).eq("id", pick.job_id).eq("user_id", uid);
@@ -209,23 +209,50 @@ async function submitOne(db: Db, uid: string, agentId: string, account: string, 
 
 const CAPTION_PROMPT = `You write TikTok captions in Russian for short clips cut from live streams (games, reactions, banter).
 Write ONE hook line (max 100 characters) that makes people watch to the end: tease the situation, never spoil the punchline, no false claims, no clickbait lies, at most one emoji, no hashtags in the hook.
-Then 3-5 relevant hashtags (game, streamer community, topic), lowercase where natural.
+Then 3-5 relevant hashtags about THIS clip only: its category/game (given below), the streamer, the topic. Never tag another game or a game you merely guess from the visuals (no #gta5 on a quiz, no #factorio on ROB RUN).
+No swearing or obscene words anywhere (TikTok cuts reach), even if the streamer swears — describe it neutrally.
 Return strict JSON {"hook": string, "hashtags": [string]}.`;
 
-async function makeCaption(db: Db, uid: string, pick: { src: string; monitor_id: string; reason: string | null }, hashtags: string): Promise<string> {
+async function makeCaption(db: Db, uid: string, pick: { src: string; monitor_id: string; reason: string | null; category: string | null }, hashtags: string): Promise<string> {
   const { data: mon } = await db.from("live_monitors").select("channel_title,input,stats").eq("id", pick.monitor_id).maybeSingle();
   const channel = mon?.channel_title ?? mon?.input ?? null;
   const { data: ca } = await db.from("clip_analysis").select("description,words").eq("job_id", pick.src).eq("user_id", uid).limit(1).maybeSingle();
   const words = Array.isArray(ca?.words) ? (ca!.words as { word?: string }[]).map((w) => w.word ?? "").join(" ").slice(0, 1500) : "";
-  const game = (mon?.stats as { last_game?: string } | null)?.last_game ?? "";
+  const { getCategories } = await import("./categorize.server");
+  const cats = await getCategories(uid);
+  const cat = cats.find((c) => c.id === pick.category);
+  const { maskProfanity } = await import("@/lib/profanity");
   try {
     const { aiRespond } = await import("@/lib/providers/llm.server");
-    const r = await aiRespond({ instructions: CAPTION_PROMPT, input: [{ role: "user", content: `Streamer: ${channel ?? "unknown"}\nGame/scene: ${game || "unknown"}\nWhy this moment was picked: ${pick.reason ?? "chat reaction spike"}\nVisual description: ${(ca?.description ?? "").slice(0, 1200)}\nSpeech: ${words || "unavailable"}` }] }, { task: "caption", json: true, maxTokens: 1500, userId: uid });
+    const r = await aiRespond({ instructions: CAPTION_PROMPT, input: [{ role: "user", content: `Streamer: ${channel ?? "unknown"}\nClip category (the only game/topic to tag): ${cat?.name ?? "unknown"}\nWhy this moment was picked: ${pick.reason ?? "chat reaction spike"}\nVisual description: ${(ca?.description ?? "").slice(0, 1200)}\nSpeech: ${words || "unavailable"}` }] }, { task: "caption", json: true, maxTokens: 1500, userId: uid });
     const j = JSON.parse(r.output_text) as { hook?: string; hashtags?: unknown };
-    const tags = Array.isArray(j.hashtags) ? j.hashtags.map((t) => `#${String(t).replace(/^#/, "").replace(/\s+/g, "")}`) : [];
-    if (j.hook) return composeCaption(j.hook, channel, hashtags, tags);
+    const tags = foreignTagFilter(Array.isArray(j.hashtags) ? j.hashtags.map((t) => `#${String(t).replace(/^#/, "").replace(/\s+/g, "")}`) : [], cats, pick.category);
+    if (j.hook) return composeCaption(maskProfanity(j.hook), channel, hashtags, tags.filter((t) => maskProfanity(t) === t));
   } catch { /* fall back to the recorded reason */ }
-  return composeCaption((pick.reason ?? "Момент со стрима").replace(/^речь:\s*/i, ""), channel, hashtags);
+  return composeCaption(maskProfanity((pick.reason ?? "Момент со стрима").replace(/^речь:\s*/i, "")), channel, hashtags);
+}
+
+/** Drops AI hashtags that name one of the owner's OTHER categories (e.g. #gta6 on a Dota clip) or common game tags outside it. */
+export function foreignTagFilter(tags: string[], cats: { id: string; name: string; aliases: string[]; twitch?: string | null }[], categoryId: string | null): string[] {
+  const norm = (x: string) => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const own = cats.find((c) => c.id === categoryId);
+  const ownKeys = new Set(own ? [own.name, own.twitch ?? "", ...own.aliases].map(norm).filter(Boolean) : []);
+  const foreign = new Set(cats.filter((c) => c.id !== categoryId).flatMap((c) => [c.name, c.twitch ?? "", ...c.aliases]).map(norm).filter((k) => k.length >= 3 && !ownKeys.has(k)));
+  // Well-known game tag families the model likes to guess from visuals; allowed only for the clip's own game.
+  const FAMILIES = [["gta", "гта", "grandtheftauto"], ["dota", "дота"], ["cs2", "кс2", "csgo", "ксго", "counterstrike", "контра"], ["factorio"], ["fortnite"], ["minecraft", "майнкрафт"],
+    ["valorant", "валорант"], ["apex"], ["warzone"], ["rust", "раст"], ["pubg", "пабг"]];
+  const ownFamily = (fam: string[]) => [...ownKeys].some((o) => fam.some((m) => o.startsWith(m)));
+  // GTA VI account: GTA V / Online tags are a different game.
+  const ownGta6 = [...ownKeys].some((o) => /^(gta|гта|grandtheftauto)(6|vi)/.test(o));
+  return tags.filter((t) => {
+    const k = norm(t);
+    if (!k || ownKeys.has(k)) return true;
+    if ([...foreign].some((f) => k === f || (f.length >= 4 && k.startsWith(f)))) return false;
+    const fam = FAMILIES.find((f) => f.some((m) => k.startsWith(m)));
+    if (!fam) return true;
+    if (!ownFamily(fam)) return false;
+    return !(ownGta6 && /^(gta|гта|grandtheftauto)(5|v(?!i)|online)/.test(k));
+  });
 }
 
 /** Keep each account's pool ahead of its slots: queue the best fresh raw clips of its streamers for packaging. */

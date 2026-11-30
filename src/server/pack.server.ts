@@ -5,6 +5,7 @@
 // updated_at so the cron drain and an open tab never both advance a row, and the paid Whisper submit has a barrier.
 import { sheetPath } from "@/lib/pack-captions";
 import { sanitizeStyleConfig, styleFor, type PackStyle } from "@/lib/pack-style";
+import { maskProfanity } from "@/lib/profanity";
 import { buildAss, titleLines, normalizeWords, boxFromVertical, validLayout, gameFocus, DEFAULT_STYLE, type Word, type PackLayout } from "@/lib/pack-captions";
 import { agentSupportsPack } from "@/lib/vps-ops";
 
@@ -23,7 +24,7 @@ export type PackState = {
   design?: number | undefined; style_at?: string | null | undefined; brand_font?: boolean | undefined;
 };
 /** Bump when the package look changes in code (overlays, crop, fonts): unposted packages are re-rendered. */
-export const PACK_DESIGN_REV = 3;
+export const PACK_DESIGN_REV = 4; // 4: swear words masked in titles/captions
 
 /** True when a finished package predates the current design, the owner's last style save, or the brand font. */
 export function packOutdated(s: Pick<PackState, "design" | "style_at" | "brand_font">, styleSavedAt: string | null, fontsNow: boolean): boolean {
@@ -231,12 +232,13 @@ async function packOverlay(db: Db, uid: string, jobId: string, words: Word[]): P
   try {
     const { aiRespond } = await import("@/lib/providers/llm.server");
     const r = await aiRespond({
-      instructions: "You write the on-screen hook title for a TikTok clip cut from a Russian-speaking live stream. 2 short lines, max 22 characters each, Russian, punchy and concrete like a TikTok headline (e.g. \"УШЁЛ КРАСИВО\" / \"ВЫВЕЗ ВСЕ БАБКИ\"). Say what happens or the punchline; no clickbait lies, no emojis, no hashtags, no streamer name. Return strict JSON {\"line1\": string, \"line2\": string}.",
+      instructions: "You write the on-screen hook title for a TikTok clip cut from a Russian-speaking live stream. 2 short lines, max 22 characters each, Russian, punchy and concrete like a TikTok headline (e.g. \"УШЁЛ КРАСИВО\" / \"ВЫВЕЗ ВСЕ БАБКИ\"). Say what happens or the punchline; no clickbait lies, no emojis, no hashtags, no streamer name. No swearing or obscene words even if the streamer swears (TikTok cuts reach) — say it neutrally (\"ПОСЛАЛ ТИММЕЙТА\", not the swear). Return strict JSON {\"line1\": string, \"line2\": string}.",
       input: [{ role: "user", content: [{ type: "input_text", text: `Момент: ${reason || "—"}\nРечь: ${transcript || "—"}` }] }],
     }, { task: "caption", json: true, maxTokens: 1500, userId: uid });
     const m = /\{[\s\S]*\}/.exec(r.output_text ?? "");
     const j = m ? JSON.parse(m[0]) as { line1?: unknown; line2?: unknown } : {};
-    return { title: titleLines([j.line1, j.line2].filter(Boolean)), badge };
+    const { maskProfanity } = await import("@/lib/profanity");
+    return { title: titleLines([j.line1, j.line2].filter(Boolean)).map(maskProfanity), badge };
   } catch { return { title: [], badge }; }
 }
 
@@ -252,11 +254,14 @@ export async function packStyleRow(db: Db, uid: string, categoryId: string | nul
  */
 export function packAss(a: { words: Word[]; cam: boolean; title?: string[] | undefined; badge?: string | undefined; brandFont: boolean; style: PackStyle; clipEnd: number }): string {
   const st = a.style;
+  const title = a.title?.map(maskProfanity);
   const extras = a.cam
-    ? { title: a.title, titleY: st.title.y, badge: a.badge, badgeY: st.badge.y, brandFont: a.brandFont, style: st }
-    : { title: a.title, titleY: 190, badge: a.badge, badgeY: 320, brandFont: a.brandFont, style: st };
-  const hasOverlay = Boolean((st.title.show && a.title?.length) || (st.badge.show && a.badge));
+    ? { title, titleY: st.title.y, badge: a.badge, badgeY: st.badge.y, brandFont: a.brandFont, style: st }
+    : { title, titleY: 190, badge: a.badge, badgeY: 320, brandFont: a.brandFont, style: st };
+  const hasOverlay = Boolean((st.title.show && title?.length) || (st.badge.show && a.badge));
   const hasCaps = st.captions.show && a.words.length > 0;
   if (!hasOverlay && !hasCaps) return "";
-  return buildAss(hasCaps ? a.words : [], { ...DEFAULT_STYLE, y: a.cam ? st.captions.y : 1560, fontSize: st.captions.size, maxWords: st.captions.maxWords }, a.clipEnd, extras);
+  // Burned-in speech: swear words keep their first/last letter, the rest is starred (TikTok reads on-screen text).
+  const words = hasCaps ? a.words.map((w) => ({ ...w, word: maskProfanity(w.word) })) : [];
+  return buildAss(words, { ...DEFAULT_STYLE, y: a.cam ? st.captions.y : 1560, fontSize: st.captions.size, maxWords: st.captions.maxWords }, a.clipEnd, extras);
 }
