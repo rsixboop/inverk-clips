@@ -8,7 +8,7 @@ import { agentSupportsYoutube } from "@/lib/vps-ops";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 export type YtLedger = { job_id: string; src: string; channel: string; state: "submitting" | "submitted" | "uploaded" | "ambiguous"; at: string; cmd_id?: string; video_id?: string; url?: string; title?: string; error?: string };
-const RUN_EVERY_MS = 10 * 60_000, STUCK_MS = 5 * 60_000, MAX_UPLOADS = 2, MAX_SAFETY = 3;
+const RUN_EVERY_MS = 10 * 60_000, STUCK_MS = 5 * 60_000, MAX_UPLOADS = 4, MAX_SAFETY = 8;
 
 export async function getYoutube(db: Db, uid: string): Promise<YoutubeSettings> {
   const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "youtube").maybeSingle();
@@ -61,7 +61,8 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
   const local = new Date(now.getTime() + off * 60_000); const localMin = local.getUTCHours() * 60 + local.getUTCMinutes();
   const { packedPool, makeCaption } = await import("./autopost.server");
   const { ensureSafe } = await import("./safety.server");
-  const { all } = await packedPool(db, uid);
+  const { all, repack } = await packedPool(db, uid);
+  const short: string[] = []; // categories whose channel found nothing: packaging is topped up for them below
   const log: string[] = []; let uploads = 0, checks = 0;
   for (const [cid, rule] of Object.entries(s.channels)) {
     if (uploads >= MAX_UPLOADS) break;
@@ -78,7 +79,7 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
       checks++;
       if ((await ensureSafe(db, uid, { id: p.job_id, output_path: p.output_path, src: p.src })).verdict === "ok") { pick = p; break; }
     }
-    if (!pick) { log.push(`${name}: нет подходящих клипов`); continue; }
+    if (!pick) { short.push(...rule.categories); log.push(`${name}: нет готовых клипов${checks >= MAX_SAFETY ? " (лимит проверок за запуск)" : ""}`); continue; }
     if (!pick.output_path) continue;
     used.add(pick.job_id); used.add(pick.src);
     const { data: job } = await db.from("jobs").select("caption").eq("id", pick.job_id).eq("user_id", uid).maybeSingle();
@@ -97,5 +98,50 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
     if (cmd) { row.state = "submitted"; row.cmd_id = cmd.id; await save(row); }
     uploads++; log.push(`${name}: «${meta.title.slice(0, 40)}»`);
   }
+  const packed = short.length ? await ytTopUp(db, uid, s, [...new Set(short)], repack, ledger) : 0;
+  if (packed) log.push(`в упаковку для YouTube: ${packed}`);
   return note(log.join(" · ") || "нет свободных слотов");
+}
+
+/** YouTube needs its own packaging demand: TikTok only packs what its slots need. Re-render outdated packages of the
+ *  short categories that are not on YouTube yet, then pack the best fresh raw clips of those categories (daily cap). */
+const YT_PACKS_PER_DAY = 12, FRESH_MS = 72 * 3600_000;
+async function ytTopUp(db: Db, uid: string, s: YoutubeSettings, cats: string[], repack: string[], ledger: YtLedger[]): Promise<number> {
+  const today = localYmd(new Date());
+  let done = s.packs_day === today ? s.packs_today ?? 0 : 0;
+  if (done >= YT_PACKS_PER_DAY) return 0;
+  const { requestPack } = await import("./pack.server");
+  const onYt = new Set(ledger.map((l) => l.src));
+  const { data: packs } = await db.from("provider_configs").select("provider,settings").eq("user_id", uid).like("provider", "pack:%").limit(3000);
+  const packState = new Map((packs ?? []).map((p) => [p.provider.slice(5), (p.settings as { state?: string }).state ?? ""]));
+  const busy = (src: string) => ["new", "transcribe_submitting", "transcribing", "layout", "render", "rendering", "verify"].includes(packState.get(src) ?? "");
+  const since = new Date(Date.now() - FRESH_MS).toISOString();
+  const { data: hl } = await db.from("live_highlights").select("job_id,monitor_id,trigger,score,chatters,created_at").eq("user_id", uid).eq("status", "done").gte("created_at", since).not("job_id", "is", null).limit(400);
+  const { data: gone } = await db.from("live_monitors").select("id").eq("user_id", uid).not("archived_at", "is", null);
+  const archived = new Set((gone ?? []).map((m) => m.id as string));
+  const raw = (hl ?? []).filter((h) => !archived.has(h.monitor_id as string));
+  const ids = [...new Set([...raw.map((h) => h.job_id as string), ...repack])];
+  const { data: jobs } = ids.length ? await db.from("jobs").select("id,plan").in("id", ids) : { data: [] };
+  const catOf = new Map((jobs ?? []).map((j) => [j.id as string, ((j.plan as { category?: { id?: string | null } | null } | null)?.category?.id) ?? null]));
+  const { getRatings } = await import("./ratings.server");
+  const rated = await getRatings(db, uid, ids);
+  const { rankScore, ratedRank } = await import("@/lib/autopost");
+  // A category already being packed for YouTube waits for that render instead of queueing more.
+  const want = cats.filter((c) => ![...packState.entries()].some(([src, st]) => busy(src) && catOf.get(src) === c));
+  const queue: string[] = [];
+  for (const c of want) {
+    const stale = repack.find((src) => catOf.get(src) === c && !onYt.has(src) && rated.get(src)?.v !== -1);
+    if (stale) { queue.push(stale); continue; }
+    const best = raw.filter((h) => catOf.get(h.job_id as string) === c && !packState.has(h.job_id as string))
+      .flatMap((h) => { const r = ratedRank(rankScore(h as never), rated.get(h.job_id as string)?.v); return r === null ? [] : [{ id: h.job_id as string, r }]; })
+      .sort((a, b) => b.r - a.r)[0];
+    if (best) queue.push(best.id);
+  }
+  let queued = 0;
+  for (const src of queue) {
+    if (done >= YT_PACKS_PER_DAY) break;
+    try { await requestPack(uid, src); done++; queued++; } catch { /* not packable */ }
+  }
+  if (queued) await saveYoutube(db, uid, { ...(await getYoutube(db, uid)), packs_day: today, packs_today: done });
+  return queued;
 }

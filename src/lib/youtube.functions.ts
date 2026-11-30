@@ -37,7 +37,8 @@ export const saveYoutubeSettings = createServerFn({ method: "POST" }).middleware
     const db = await admin();
     const { getYoutube, saveYoutube } = await import("@/server/youtube.server");
     const cur = await getYoutube(db, context.userId);
-    await saveYoutube(db, context.userId, { ...data, ...(cur.last_run ? { last_run: cur.last_run } : {}), ...(cur.last_note ? { last_note: cur.last_note } : {}) });
+    const { last_run, last_note, packs_day, packs_today } = cur; // server-owned bookkeeping is never overwritten by the form
+    await saveYoutube(db, context.userId, { enabled: data.enabled, privacy: data.privacy, channels: data.channels, ...(last_run ? { last_run } : {}), ...(last_note ? { last_note } : {}), ...(packs_day ? { packs_day, packs_today: packs_today ?? 0 } : {}) });
     return { ok: true };
   });
 

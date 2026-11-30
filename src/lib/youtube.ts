@@ -7,7 +7,7 @@ export type YoutubeSettings = {
   /** "private" until Google's API audit passes: unaudited projects can only upload private videos anyway. */
   privacy: "private" | "unlisted" | "public";
   channels: Record<string, YtChannelRule>;
-  last_run?: string; last_note?: string;
+  last_run?: string; last_note?: string; packs_day?: string; packs_today?: number;
 };
 export const YT_DEFAULTS: YoutubeSettings = { enabled: false, privacy: "private", channels: {} };
 export const YT_RULE: YtChannelRule = { enabled: true, categories: [], per_day: 3, from: "10:00", to: "23:00" };
@@ -30,7 +30,8 @@ export function sanitizeYoutube(raw: unknown): YoutubeSettings {
     };
   }
   return { enabled: r.enabled === true, privacy: r.privacy === "public" || r.privacy === "unlisted" ? r.privacy : "private", channels,
-    ...(r.last_run ? { last_run: r.last_run } : {}), ...(r.last_note ? { last_note: r.last_note } : {}) };
+    ...(r.last_run ? { last_run: r.last_run } : {}), ...(r.last_note ? { last_note: r.last_note } : {}),
+    ...(typeof r.packs_day === "string" ? { packs_day: r.packs_day, packs_today: Number(r.packs_today ?? 0) || 0 } : {}) };
 }
 
 const mins = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
