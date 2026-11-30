@@ -11,7 +11,7 @@ type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmi
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
 
 export const LEDGER = "autopost:";
-const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000, MAX_SAFETY_CHECKS = 4;
+const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000, MAX_SAFETY_CHECKS = 4, MAX_REPACKS = 4;
 export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed"; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
 
 export async function getAutopost(uid: string): Promise<AutopostSettings> {
@@ -103,14 +103,28 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   const hlBy = new Map((hls ?? []).map((h) => [h.job_id as string, h]));
   const { getRatings } = await import("./ratings.server");
   const ratings = await getRatings(db, uid, srcIds);
+  // Only post packages rendered with the current design / owner style; outdated ones are re-rendered first.
+  const { packOutdated, requestPack } = await import("./pack.server");
+  const [{ data: packRows }, { data: styleRow }, { data: agentRow }] = await Promise.all([
+    srcIds.length ? db.from("provider_configs").select("provider,settings").eq("user_id", uid).in("provider", srcIds.map((id) => `pack:${id}`)) : Promise.resolve({ data: [] as { provider: string; settings: unknown }[] }),
+    db.from("provider_configs").select("updated_at").eq("user_id", uid).eq("provider", "pack_style").maybeSingle(),
+    db.from("vps_agents").select("info").eq("user_id", uid).is("revoked_at", null).order("paired_at", { ascending: false }).limit(1).maybeSingle(),
+  ]);
+  const packOf = new Map((packRows ?? []).map((r) => [r.provider.slice(5), r.settings as { state?: string; design?: number; style_at?: string | null; brand_font?: boolean }]));
+  const fontsNow = (agentRow?.info as { fonts?: boolean } | null)?.fonts === true;
+  const repack: string[] = [];
   const pool = (packed ?? []).flatMap((j) => {
     const src = (j.plan as { packaged_from: string }).packaged_from; const h = hlBy.get(src);
     if (!h || usedJobs.has(j.id) || usedJobs.has(src)) return [];
+    const pk = packOf.get(src);
+    if (!pk || pk.state !== "done") return []; // being (re-)rendered
+    if (packOutdated(pk, styleRow?.updated_at ?? null, fontsNow)) { repack.push(src); return []; }
     const category = ((j.plan as { category?: { id?: string | null } | null }).category?.id) ?? null;
     const rank = ratedRank(rankScore({ job_id: src, monitor_id: h.monitor_id, trigger: h.trigger, score: Number(h.score), chatters: h.chatters, created_at: h.created_at }), ratings.get(src)?.v);
     if (rank === null) return []; // owner 👎 in the feed
     return [{ job_id: j.id, src, output_path: j.output_path as string | null, category, monitor_id: h.monitor_id as string, rank, reason: h.reason as string | null }];
   }).sort((a, b) => b.rank - a.rank);
+  for (const src of repack.slice(0, MAX_REPACKS)) { try { await requestPack(uid, src); } catch { /* source gone */ } }
 
   // Content safety (owner rule): a clip is posted only after a vision check found no nudity; blocked clips never return.
   const { ensureSafe } = await import("./safety.server");
@@ -128,6 +142,7 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
     return null;
   };
   const reserved = new Set<string>(); let submits = 0; const log: string[] = []; const deficits: Record<string, number> = {};
+  if (repack.length) log.push(`перерисовываю под текущее оформление: ${Math.min(repack.length, MAX_REPACKS)} из ${repack.length}`);
   for (const [account, rule] of Object.entries(s.accounts)) {
     if (!rule.enabled || (!rule.categories.length && !rule.monitors.length)) continue;
     const ch = channels.get(account);

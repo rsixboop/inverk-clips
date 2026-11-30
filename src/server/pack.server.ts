@@ -19,7 +19,18 @@ export type PackState = {
   cmd_id?: string | undefined; render_since?: string | undefined; out_path?: string | undefined; out_job?: string | undefined;
   note?: string | undefined; error?: string | undefined; result?: Record<string, unknown> | undefined;
   title?: string[] | undefined; badge?: string | undefined;
+  /** What the package was rendered with: outdated packages are re-rendered before autoposting. */
+  design?: number | undefined; style_at?: string | null | undefined; brand_font?: boolean | undefined;
 };
+/** Bump when the package look changes in code (overlays, crop, fonts): unposted packages are re-rendered. */
+export const PACK_DESIGN_REV = 3;
+
+/** True when a finished package predates the current design, the owner's last style save, or the brand font. */
+export function packOutdated(s: Pick<PackState, "design" | "style_at" | "brand_font">, styleSavedAt: string | null, fontsNow: boolean): boolean {
+  if ((s.design ?? 0) < PACK_DESIGN_REV) return true;
+  if (styleSavedAt && (!s.style_at || Date.parse(s.style_at) < Date.parse(styleSavedAt))) return true;
+  return fontsNow && s.brand_font === false;
+}
 type Row = { id: string; user_id: string; provider: string; settings: PackState; updated_at: string };
 
 const ACTIVE: PackState["state"][] = ["new", "transcribe_submitting", "transcribing", "layout", "render", "rendering", "verify"];
@@ -126,7 +137,7 @@ async function step(db: Db, r: Row) {
     const captions = words.length && info.libass !== false;
     // Layout (1080×1920): webcam 0–700 with the channel badge and a 2-line hook title on the seam; captions in the
     // lower game area above TikTok's bottom UI. Without a webcam: title above the square game, captions below it.
-    const st = await packStyleFor(db, uid, (job.plan as { category?: { id?: string | null } | null } | null)?.category?.id ?? null);
+    const { style: st, updated_at: style_at } = await packStyleRow(db, uid, (job.plan as { category?: { id?: string | null } | null } | null)?.category?.id ?? null);
     const ass = info.libass === false ? "" : packAss({ words: captions ? words : [], cam: Boolean(L.cam), title: s.title, badge: s.badge, brandFont: info.fonts === true, style: st, clipEnd: Number(job.target_seconds) + 5 });
     const out_path = `${uid}/packed/${job.id}.mp4`;
     const src = s.src_kind === "master" ? masterPath(job.output_path) : job.output_path;
@@ -140,7 +151,7 @@ async function step(db: Db, r: Row) {
       ...(sheetUp ? { sheet_upload_url: sheetUp.signedUrl } : {}), // agent 1.7+ uploads a frame contact sheet (content-safety check)
     } as never }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
     const { data: cmd } = await db.from("vps_commands").select("id").eq("user_id", uid).eq("idem_key", idem_key).single();
-    return save(db, r, { ...s, state: "rendering", cmd_id: cmd?.id, out_path, render_since: new Date().toISOString(), note: captions ? undefined : (s.note ?? "без субтитров") });
+    return save(db, r, { ...s, state: "rendering", cmd_id: cmd?.id, out_path, render_since: new Date().toISOString(), design: PACK_DESIGN_REV, style_at, brand_font: info.fonts === true, note: captions ? undefined : (s.note ?? "без субтитров") });
   }
   if (s.state === "rendering" && s.cmd_id) {
     const { data: cmd } = await db.from("vps_commands").select("status,result,error").eq("id", s.cmd_id).maybeSingle();
@@ -229,10 +240,10 @@ async function packOverlay(db: Db, uid: string, jobId: string, words: Word[]): P
   } catch { return { title: [], badge }; }
 }
 
-/** The owner's style for a clip category (Оформление page), default look when none is saved. */
-export async function packStyleFor(db: Db, uid: string, categoryId: string | null): Promise<PackStyle> {
-  const { data } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "pack_style").maybeSingle();
-  return styleFor(sanitizeStyleConfig(data?.settings), categoryId);
+/** The owner's style for a clip category (Оформление page), default look when none is saved, + when it was saved. */
+export async function packStyleRow(db: Db, uid: string, categoryId: string | null): Promise<{ style: PackStyle; updated_at: string | null }> {
+  const { data } = await db.from("provider_configs").select("settings,updated_at").eq("user_id", uid).eq("provider", "pack_style").maybeSingle();
+  return { style: styleFor(sanitizeStyleConfig(data?.settings), categoryId), updated_at: data?.updated_at ?? null };
 }
 
 /**
