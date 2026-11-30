@@ -69,7 +69,7 @@ export async function handleWorker(request: Request): Promise<Response> {
     return (await handleFolder(db, uid, body)) ?? Response.json({ error: "bad request" }, { status: 400 });
   }
   if (body.action === "status") { // recorder heartbeat: per-monitor buffer/ready/error, shown in Sources
-    const list = Array.isArray((body as any).monitors) ? (body as any).monitors.slice(0, 20) : [];
+    const list = Array.isArray((body as any).monitors) ? (body as any).monitors.slice(0, 80) : []; // was 20: channels past the 20th never got a heartbeat
     const at = new Date().toISOString();
     for (const m of list) {
       if (typeof m?.id !== "string") continue;

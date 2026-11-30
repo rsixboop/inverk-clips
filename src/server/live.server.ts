@@ -169,12 +169,32 @@ async function recordTwitchGame(db: Admin, m: Monitor, game: string) {
 }
 
 /** Background drain: advance every due monitor in parallel within the budget. */
+/** Monitors one minute tick can keep fresh: a Worker holds at most 6 open connections (each Twitch chat sample is one
+ *  IRC socket), so 6 slots each take the next due monitor as soon as they are free. Offline checks return in ~1 s; a
+ *  live channel keeps its 18 s sample (shorter samples would see fewer distinct chatters per spike). The old fixed
+ *  batch waited for the slowest of 6 monitors, so a tick advanced only 6 monitors in total: at 20 monitors live
+ *  channels went >5 min without an observation, capture eligibility lapsed and the recorder dropped their buffers
+ *  ("Нет ссылки на эфир", then "Нет записи до этого момента"). */
+export const LIVE_SLOTS = 6, LIVE_SAMPLE_MS = 18_000;
 export async function drainLive(budgetMs: number, userId?: string) {
   const { supabaseAdmin: db } = await import("@/integrations/supabase/client.server");
+  const deadline = Date.now() + budgetMs;
   const { data: controls } = await db.from("recorder_controls").select("user_id").eq("paused", true).limit(1000);
-  let q = db.from("live_monitors").select("id,user_id").eq("enabled", true).is("archived_at", null).neq("status", "stopped").lte("next_poll_at", new Date().toISOString()).order("next_poll_at").limit(6);
+  let q = db.from("live_monitors").select("id,user_id,status").eq("enabled", true).is("archived_at", null).neq("status", "stopped").lte("next_poll_at", new Date().toISOString()).order("next_poll_at").limit(60);
   if (userId) q = q.eq("user_id", userId);
   const { data } = await q;
-  const done = await Promise.all((data ?? []).filter(r => !(controls ?? []).some(c => c.user_id === r.user_id)).map((r) => advanceMonitor(db, r.id, Math.max(5000, budgetMs - 5000)).catch((e) => { console.error("live monitor", e); return false; })));
-  return done.filter(Boolean).length;
+  const queue = (data ?? []).filter((r) => !(controls ?? []).some((c) => c.user_id === r.user_id));
+  let advanced = 0;
+  const slot = async () => {
+    for (;;) {
+      const left = deadline - Date.now() - 2_000;
+      // A live channel needs a full sample; with less time left only quick offline checks are taken.
+      const i = queue.findIndex((r) => r.status !== "live" || left >= LIVE_SAMPLE_MS);
+      if (i < 0 || left < 3_000) return;
+      const [r] = queue.splice(i, 1);
+      if (await advanceMonitor(db, r!.id as string, Math.min(LIVE_SAMPLE_MS, Math.max(5_000, left))).catch((e) => { console.error("live monitor", e); return false; })) advanced++;
+    }
+  };
+  await Promise.all(Array.from({ length: LIVE_SLOTS }, slot));
+  return advanced;
 }
