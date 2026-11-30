@@ -11,7 +11,7 @@ Stdlib only.
 """
 import json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.11"
+VERSION = "1.12"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -35,13 +35,30 @@ def token():
     except FileNotFoundError: return ""
 
 def call(c, body, tok=None):
-    req = urllib.request.Request(c["server"].rstrip("/") + "/api/public/vps/agent", data=json.dumps(body, default=str).encode(),
-        headers={"content-type": "application/json", "user-agent": "inverk-agent/" + VERSION, **({"authorization": "Bearer " + tok} if tok else {})}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        detail = e.read()[:300].decode("utf-8", "replace")
-        raise RuntimeError(f"HTTP {e.code} {detail}") from None
+    data = json.dumps(body, default=str).encode()
+    for _ in range(3):
+        req = urllib.request.Request(c["server"].rstrip("/") + "/api/public/vps/agent", data=data,
+            headers={"content-type": "application/json", "user-agent": "inverk-agent/" + VERSION, **({"authorization": "Bearer " + tok} if tok else {})}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            # App moved to a custom primary domain: urllib never re-POSTs a 307/308. Follow it and remember the new
+            # origin (in memory and in config.json) so the agent keeps working (2026-11-30 outage).
+            loc = e.headers.get("location") if e.code in (301, 302, 307, 308) else None
+            origin = "/".join(urllib.parse.urljoin(req.full_url, loc).split("/")[:3]) if loc else None
+            if origin and origin.startswith("https://") and origin != c["server"].rstrip("/"):
+                log("app moved:", c["server"], "->", origin); c["server"] = origin
+                try:
+                    p = os.path.join(CONF_DIR, "config.json")
+                    with open(p) as f: cur = json.load(f)
+                    cur["server"] = origin
+                    with open(p + ".tmp", "w") as f: json.dump(cur, f)
+                    os.replace(p + ".tmp", p)
+                except Exception: pass
+                continue
+            detail = e.read()[:300].decode("utf-8", "replace")
+            raise RuntimeError(f"HTTP {e.code} {detail}") from None
+    raise RuntimeError("too many redirects")
 
 # ---------- state (idempotency) ----------
 def load_state():

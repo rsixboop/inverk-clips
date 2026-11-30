@@ -9,9 +9,9 @@ renders a 1080x1920 vertical MP4, uploads it to a one-time signed URL and report
 The worker token is asked once (hidden input) and stored in your user profile, never printed or logged.
 Windows: start inverk-recorder.bat (downloaded from Sources). Others: INVERK_URL=https://... python3 recorder.py
 """
-import base64, calendar, csv, getpass, glob, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import base64, calendar, csv, getpass, glob, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = "2.8"
+VERSION = "2.9"
 SEG, PRE, POST = 10, 20, 15
 DRIFT_S = 4.0  # PTS-vs-mtime disagreement (s) that marks a timestamp discontinuity in a live segment
 KEEP_S = int(os.environ.get("INVERK_KEEP_SECONDS", "900"))
@@ -80,12 +80,23 @@ def find_tools():
 UA = "inverk-recorder/2.5"  # default Python-urllib UA is blocked (403 / error code 1010) by the storage edge
 _re_tok = __import__("re").compile(r"token=[^&\s\"']+")
 def api(action, **kw):
-    req = urllib.request.Request(f"{APP}/api/public/live/worker", data=json.dumps({"action": action, **kw}).encode(),
-                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "User-Agent": UA}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r: return json.load(r)
-    except urllib.error.HTTPError as e: return {"error": sanitize(f"api/{action}: HTTP {e.code} {e.read()[:200].decode('utf-8', 'replace')}")}
-    except Exception as e: return {"error": sanitize(f"api/{action}: network {e}")}
+    global APP
+    body = json.dumps({"action": action, **kw}).encode()
+    for _ in range(3):
+        req = urllib.request.Request(f"{APP}/api/public/live/worker", data=body,
+                                     headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "User-Agent": UA}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r: return json.load(r)
+        except urllib.error.HTTPError as e:
+            # The app moved to another domain (owner set a custom primary domain): urllib never re-POSTs a 307/308,
+            # so follow it here and keep the new origin for every later call (2026-11-30 outage).
+            loc = e.headers.get("location") if e.code in (301, 302, 307, 308) else None
+            if loc and loc.startswith("https://"):
+                origin = "/".join(urllib.parse.urljoin(req.full_url, loc).split("/")[:3])
+                if origin != APP: print(f"приложение переехало: {APP} → {origin}", flush=True); APP = origin; continue
+            return {"error": sanitize(f"api/{action}: HTTP {e.code} {e.read()[:200].decode('utf-8', 'replace')}")}
+        except Exception as e: return {"error": sanitize(f"api/{action}: network {e}")}
+    return {"error": f"api/{action}: too many redirects"}
 
 # ---------- buffer index (pure, unit-tested) ----------
 def read_index(session_dir):
