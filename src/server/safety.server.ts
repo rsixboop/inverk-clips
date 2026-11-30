@@ -44,7 +44,7 @@ export async function getSafety(db: Db, uid: string, packedJobId: string): Promi
 }
 
 /** Cached verdict, or one vision check now. Only "ok" may be posted; "unknown" is retried after an hour. */
-export async function ensureSafe(db: Db, uid: string, packed: { id: string; output_path: string | null; src: string }): Promise<SafetyVerdict> {
+async function ensureVisual(db: Db, uid: string, packed: { id: string; output_path: string | null; src: string }): Promise<SafetyVerdict> {
   const cached = await getSafety(db, uid, packed.id);
   // An "ok" sheet verdict without a cover for the CURRENT render (checked before covers existed, or the package was
   // re-rendered since — same job id, new sheet and timing) is checked once more, so the post gets a matching cover.
@@ -81,4 +81,40 @@ export async function ensureSafe(db: Db, uid: string, packed: { id: string; outp
   } catch (e) {
     return save({ verdict: "unknown", reason: `проверка недоступна: ${(e as Error).message.slice(0, 120)}`, source, at });
   }
+}
+
+// Speech gate (owner 2026-11-30: TikTok muted two GTA posts for Community Guidelines — one was xQc swearing about
+// race/ethnicity and calling people "Epstein"). The vision check cannot hear; this one reads the clip's transcript.
+const SPEECH_PROMPT = `You check the spoken words of a short clip from a live stream before it is posted to TikTok. TikTok mutes or removes videos whose audio breaks its Community Guidelines.
+BLOCK when the speech contains any of: slurs or insults about race, ethnicity, nationality, religion, gender or sexuality; mocking or debating someone's race/ethnicity/religion; accusing real people of crimes or pedophilia (e.g. calling someone an "Epstein" person); sexual content or explicit sexual jokes; harassment or threats toward a real person; extremist, terrorist or Nazi references; promotion of drugs; self-harm; political or war propaganda; strong profanity aimed at a person ("f*** you", "иди нах*й", etc.) or more than three strong swear words overall.
+ALLOW: ordinary game talk, jokes, mild swearing used as exclamation (one or two "бл*", "shit"), game violence, banter without slurs.
+If unsure, BLOCK. Return strict JSON {"block": boolean, "reason": short Russian explanation naming the problem}.`;
+export type SpeechVerdict = { verdict: "ok" | "blocked" | "unknown"; reason: string; at: string };
+
+async function ensureSpeech(db: Db, uid: string, src: string): Promise<SpeechVerdict> {
+  const key = `speechsafe:${src}`;
+  const { data: row } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", key).maybeSingle();
+  const cached = row?.settings as SpeechVerdict | undefined;
+  if (cached && (cached.verdict !== "unknown" || Date.now() - Date.parse(cached.at) < UNKNOWN_RETRY_MS)) return cached;
+  const save = async (v: SpeechVerdict) => { await db.from("provider_configs").upsert({ user_id: uid, provider: key, settings: v as never, updated_at: v.at }, { onConflict: "user_id,provider" }); return v; };
+  const at = new Date().toISOString();
+  const { data: ca } = await db.from("clip_analysis").select("words").eq("job_id", src).eq("user_id", uid).limit(1).maybeSingle();
+  const text = (Array.isArray(ca?.words) ? (ca!.words as { word?: string }[]) : []).map((w) => String(w.word ?? "").trim()).filter(Boolean).join(" ").slice(0, 6000);
+  if (text.split(/\s+/).length < 3) return save({ verdict: "ok", reason: "речи нет", at });
+  try {
+    const r = await aiRespond({ instructions: SPEECH_PROMPT, input: [{ role: "user", content: [{ type: "input_text" as const, text: `Transcript:\n${text}` }] }] }, { task: "safety", json: true, maxTokens: 400, userId: uid });
+    const m = /\{[\s\S]*\}/.exec(r.output_text ?? "");
+    const j = m ? JSON.parse(m[0]) as { block?: unknown; reason?: unknown } : null;
+    if (!j || typeof j.block !== "boolean") return save({ verdict: "unknown", reason: "проверка речи не дала ответа", at });
+    return save({ verdict: j.block ? "blocked" : "ok", reason: String(j.reason ?? "").slice(0, 200) || (j.block ? "речь нарушает правила TikTok" : ""), at });
+  } catch (e) { return save({ verdict: "unknown", reason: `проверка речи недоступна: ${(e as Error).message.slice(0, 100)}`, at }); }
+}
+
+/** Visual check (nudity + cover) and speech check (Community Guidelines); only both "ok" may be posted. */
+export async function ensureSafe(db: Db, uid: string, packed: { id: string; output_path: string | null; src: string }): Promise<SafetyVerdict> {
+  const v = await ensureVisual(db, uid, packed);
+  if (v.verdict !== "ok") return v;
+  const sp = await ensureSpeech(db, uid, packed.src);
+  if (sp.verdict === "ok") return v;
+  return { ...v, verdict: sp.verdict, reason: sp.verdict === "blocked" ? `речь: ${sp.reason}` : sp.reason };
 }

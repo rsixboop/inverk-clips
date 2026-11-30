@@ -160,11 +160,12 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
   for (const l of ledger.filter((x) => x.state === "submitted" && now.getTime() - Date.parse(x.at) < 48 * 3600_000)) {
     if (safetyChecks >= MAX_SAFETY_CHECKS) break;
     const { getSafety } = await import("./safety.server");
-    if (await getSafety(db, uid, l.job_id)) continue;
+    const { data: heard } = await db.from("provider_configs").select("provider").eq("user_id", uid).eq("provider", `speechsafe:${l.src_job ?? l.job_id}`).maybeSingle();
+    if (await getSafety(db, uid, l.job_id) && heard) continue; // both checks done (speech check added 2026-11-30)
     const { data: j } = await db.from("jobs").select("output_path").eq("id", l.job_id).eq("user_id", uid).maybeSingle();
     safetyChecks++;
     const v = await ensureSafe(db, uid, { id: l.job_id, output_path: j?.output_path ?? null, src: l.src_job ?? l.job_id });
-    if (v.verdict === "blocked") log.push(`⚠️ уже в очереди Buffer клип с наготой (${l.job_id.slice(0, 8)}): ${v.reason}`);
+    if (v.verdict === "blocked") log.push(`⚠️ уже в очереди Buffer клип, который нарушает правила (${l.job_id.slice(0, 8)}): ${v.reason}`);
   }
   const packed_now = await topUpPacks(db, uid, s, deficits);
   return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");
