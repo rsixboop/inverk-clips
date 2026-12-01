@@ -11,7 +11,7 @@ type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmi
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
 
 export const LEDGER = "autopost:";
-const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 72 * 3600_000, STUCK_MS = 5 * 60_000, MAX_SAFETY_CHECKS = 4, MAX_REPACKS = 4;
+const RUN_EVERY_MS = 10 * 60_000, MAX_SUBMITS = 3, FRESH_MS = 120 * 3600_000, STUCK_MS = 5 * 60_000, MAX_SAFETY_CHECKS = 4, MAX_REPACKS = 4;
 export type LedgerRow = { job_id: string; src_job?: string | undefined; account: string; due_at: string | null; mode: string; state: "submitting" | "submitted" | "failed" | "removed"; removed_at?: string | undefined; cmd_id?: string | undefined; caption?: string | undefined; error?: string | undefined; at: string };
 
 export async function getAutopost(uid: string): Promise<AutopostSettings> {

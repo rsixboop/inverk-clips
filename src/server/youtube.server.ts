@@ -114,7 +114,7 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
 
 /** YouTube needs its own packaging demand: TikTok only packs what its slots need. Re-render outdated packages of the
  *  short categories that are not on YouTube yet, then pack the best fresh raw clips of those categories (daily cap). */
-const YT_PACKS_PER_DAY = 16, FRESH_MS = 72 * 3600_000;
+const YT_PACKS_PER_DAY = 16, FRESH_MS = 120 * 3600_000; // owner 2026-12-01: 5 days (recording paused, stock lasts longer)
 async function ytTopUp(db: Db, uid: string, s: YoutubeSettings, cats: string[], repack: string[], ledger: YtLedger[]): Promise<number> {
   const today = localYmd(new Date());
   let done = s.packs_day === today ? s.packs_today ?? 0 : 0;
