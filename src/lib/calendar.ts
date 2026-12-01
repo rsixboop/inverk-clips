@@ -14,6 +14,8 @@ type YtUpload = { id: string; channel: string; at: string; title: string; url: s
 export function buildCalendar(a: {
   posts: BufPost[]; tiktokNames: Record<string, string>; uploads: YtUpload[]; ytNames: Record<string, string>;
   ytRules: Record<string, YtChannelRule>; ytEnabled: boolean; from: number; to: number; now: number; tzOffsetMin: number;
+  /** Best ready packages per YouTube channel, in pick order (preview of what the planned slots will take). */
+  ytNext?: Record<string, { job_id: string; title: string }[]>;
 }): CalItem[] {
   const out: CalItem[] = [];
   const inRange = (t: number) => t >= a.from && t < a.to;
@@ -37,13 +39,14 @@ export function buildCalendar(a: {
 const mins = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
 /** Estimated future YouTube uploads: per channel and local day, per_day slots evenly spread in its window; slots
  *  already used today (uploads) and past slots are skipped. An estimate — the real upload happens on the next run. */
-export function ytPlanned(a: { uploads: YtUpload[]; ytNames: Record<string, string>; ytRules: Record<string, YtChannelRule>; from: number; to: number; now: number; tzOffsetMin: number }): CalItem[] {
+export function ytPlanned(a: { uploads: YtUpload[]; ytNames: Record<string, string>; ytRules: Record<string, YtChannelRule>; from: number; to: number; now: number; tzOffsetMin: number; ytNext?: Record<string, { job_id: string; title: string }[]> | undefined }): CalItem[] {
   const out: CalItem[] = []; const off = a.tzOffsetMin * 60_000; const DAY = 86_400_000;
   for (const [cid, r] of Object.entries(a.ytRules)) {
     if (!r.enabled || r.per_day <= 0 || !r.categories.length || !a.ytNames[cid]) continue;
     const start = mins(r.from), end = mins(r.to); const span = (end > start ? end - start : 1440 - start + end) || 1440;
     const gap = span / r.per_day;
     const mine = a.uploads.filter((u) => u.channel === cid).map((u) => Date.parse(u.at));
+    const next = [...(a.ytNext?.[cid] ?? [])]; // assigned to the channel's planned slots in time order
     for (let d = Math.floor((Math.max(a.from, a.now) + off) / DAY) * DAY - off; d < a.to; d += DAY) {
       const done = mine.filter((t) => t >= d && t < d + DAY).length;
       let left = r.per_day - done;
@@ -52,7 +55,10 @@ export function ytPlanned(a: { uploads: YtUpload[]; ytNames: Record<string, stri
         if (t <= a.now || t < a.from || t >= a.to) continue;
         if (mine.some((m) => Math.abs(m - t) < gap * 60_000 * 0.9)) continue;
         left--;
-        out.push({ id: `plan:${cid}:${t}`, platform: "youtube", account: a.ytNames[cid]!, at: new Date(t).toISOString(), title: "Лучший готовый клип категории", status: "planned", link: null, views: null });
+        const pick = next.shift();
+        out.push({ id: `plan:${cid}:${t}`, platform: "youtube", account: a.ytNames[cid]!, at: new Date(t).toISOString(), status: "planned", link: null, views: null,
+          title: pick?.title || (a.ytNext ? "Клипа пока нет — упакуется к этому времени" : "Лучший готовый клип категории"),
+          note: pick ? "Предварительно: перед загрузкой клип ещё проходит проверки, порядок может измениться" : undefined });
       }
     }
   }

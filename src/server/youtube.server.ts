@@ -101,6 +101,12 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
     if (cmd) { row.state = "submitted"; row.cmd_id = cmd.id; await save(row); }
     uploads++; log.push(`${name}: «${meta.title.slice(0, 40)}»`);
   }
+  // Keep a day's stock ready per channel (not only when a slot found nothing), so the calendar always has real clips.
+  for (const [cid, rule] of Object.entries(s.channels)) {
+    if (!rule.enabled || !connected.has(cid)) continue;
+    const ready = all.filter((p) => p.category && rule.categories.includes(p.category) && !used.has(p.job_id) && !used.has(p.src)).length;
+    if (ready < rule.per_day) short.push(...rule.categories);
+  }
   const packed = short.length ? await ytTopUp(db, uid, s, [...new Set(short)], repack, ledger) : 0;
   if (packed) log.push(`в упаковку для YouTube: ${packed}`);
   return note(log.join(" · ") || "нет свободных слотов");
@@ -108,7 +114,7 @@ export async function runYoutube(db: Db, uid: string, force = false): Promise<st
 
 /** YouTube needs its own packaging demand: TikTok only packs what its slots need. Re-render outdated packages of the
  *  short categories that are not on YouTube yet, then pack the best fresh raw clips of those categories (daily cap). */
-const YT_PACKS_PER_DAY = 12, FRESH_MS = 72 * 3600_000;
+const YT_PACKS_PER_DAY = 16, FRESH_MS = 72 * 3600_000;
 async function ytTopUp(db: Db, uid: string, s: YoutubeSettings, cats: string[], repack: string[], ledger: YtLedger[]): Promise<number> {
   const today = localYmd(new Date());
   let done = s.packs_day === today ? s.packs_today ?? 0 : 0;

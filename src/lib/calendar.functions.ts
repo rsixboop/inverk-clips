@@ -25,8 +25,27 @@ export const getCalendar = createServerFn({ method: "POST" }).middleware([requir
       return { id: l.job_id, channel: l.channel, at: l.at, title: l.title ?? "", url: l.url ?? null, privacy: v?.privacy ?? null, views: v?.views ?? null, state: l.state }; });
     const yt = await getYoutube(db, uid);
     const now = Date.now();
+    // Preview of what each YouTube channel takes next: the same ranked pool the uploader uses, minus clips already on
+    // YouTube or deleted on TikTok. Titles = the package's burned-in hook, else the TikTok caption's first line.
+    const ytNext: Record<string, { job_id: string; title: string }[]> = {};
+    if (yt.enabled && Object.keys(yt.channels).length) {
+      const { packedPool } = await import("@/server/autopost.server");
+      const { all } = await packedPool(db, uid);
+      const used = new Set((await ytLedger(db, uid)).flatMap((l) => [l.job_id, l.src]));
+      const { data: removed } = await db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", "autopost:%").eq("settings->>state", "removed");
+      for (const r of removed ?? []) { const x = r.settings as { job_id?: string; src_job?: string }; if (x.job_id) used.add(x.job_id); if (x.src_job) used.add(x.src_job); }
+      const srcs = all.map((p) => p.src);
+      const { data: packs } = srcs.length ? await db.from("provider_configs").select("provider,settings").eq("user_id", uid).in("provider", srcs.map((x) => `pack:${x}`)) : { data: [] };
+      const titleOf = new Map((packs ?? []).map((p) => [p.provider.slice(5), ((p.settings as { title?: string[] }).title ?? []).join(" ").trim()]));
+      const { data: caps } = all.length ? await db.from("jobs").select("id,caption").in("id", all.map((p) => p.job_id)) : { data: [] };
+      const capOf = new Map((caps ?? []).map((j) => [j.id as string, String(j.caption ?? "").split("\n")[0]!.trim()]));
+      for (const [cid, rule] of Object.entries(yt.channels)) {
+        ytNext[cid] = all.filter((p) => p.category && rule.categories.includes(p.category) && !used.has(p.job_id) && !used.has(p.src))
+          .slice(0, 30).map((p) => { used.add(p.job_id); return { job_id: p.job_id, title: titleOf.get(p.src) || capOf.get(p.job_id) || "Готовый клип" }; });
+      }
+    }
     return {
-      items: buildCalendar({ posts, tiktokNames, uploads, ytNames, ytRules: yt.channels, ytEnabled: yt.enabled, from: Date.parse(data.from), to: Date.parse(data.to), now, tzOffsetMin: tzOffsetMinutes(new Date(now)) }),
+      items: buildCalendar({ posts, tiktokNames, uploads, ytNames, ytRules: yt.channels, ytEnabled: yt.enabled, ytNext, from: Date.parse(data.from), to: Date.parse(data.to), now, tzOffsetMin: tzOffsetMinutes(new Date(now)) }),
       accounts: [...Object.values(tiktokNames).map((n) => ({ platform: "tiktok" as const, name: n })), ...Object.values(ytNames).map((n) => ({ platform: "youtube" as const, name: n }))],
     };
   });
