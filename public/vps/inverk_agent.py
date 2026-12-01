@@ -11,7 +11,7 @@ Stdlib only.
 """
 import calendar, json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.13"
+VERSION = "1.14"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
@@ -304,18 +304,26 @@ def tiktok_gone(posts):
         if e.get("gone") or now - e.get("at", 0) < TT_RECHECK_S: d["tiktok_gone"] = bool(e.get("gone")); continue
         fresh.append((p, link))
     results = []
+    stats = {"ok": 0, "gone": 0, "fail": 0, "last_error": None, "at": iso(now)}
     for p, link in fresh[:40]:
+        # Buffer stores "https://tiktok.com/@…"; oEmbed only knows the canonical www host.
+        canon = re.sub(r"^https?://(?:m\.|vm\.)?tiktok\.com/", "https://www.tiktok.com/", link)
         try:
-            with urllib.request.urlopen(urllib.request.Request("https://www.tiktok.com/oembed?" + urllib.parse.urlencode({"url": link}), headers={"user-agent": "Mozilla/5.0"}), timeout=15) as r:
-                results.append((p, False if r.status == 200 else None))
-        except urllib.error.HTTPError as e: results.append((p, True if e.code in (400, 404) else None))
-        except Exception: results.append((p, None))
+            with urllib.request.urlopen(urllib.request.Request("https://www.tiktok.com/oembed?" + urllib.parse.urlencode({"url": canon}),
+                    headers={"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36", "accept": "application/json"}), timeout=15) as r:
+                ok = r.status == 200 and b"author" in r.read(4000)
+                results.append((p, False if ok else None)); stats["ok" if ok else "fail"] += 1
+        except urllib.error.HTTPError as e:
+            g = e.code in (400, 404); results.append((p, True if g else None)); stats["gone" if g else "fail"] += 1
+            if not g: stats["last_error"] = f"HTTP {e.code}"
+        except Exception as e: results.append((p, None)); stats["fail"] += 1; stats["last_error"] = f"{type(e).__name__}: {e}"[:120]
     gone = [p for p, g in results if g]
     if len(results) >= 3 and len(gone) > len(results) / 2: gone = []; results = [(p, None) for p, _ in results]  # looks like a block, not deletions
     for p, g in results:
         if g is None: continue
         cache[p["key"]] = {"gone": bool(g) and p in gone, "at": now}
         p["data"]["tiktok_gone"] = cache[p["key"]]["gone"]
+    if results: b["tt_check"] = stats  # shown on the channels row so a blocked/broken check is visible
     b["tt_gone"] = dict(list(cache.items())[-500:]); save_buf(b)
 
 def mirror_buffer(c, tok):
@@ -367,10 +375,11 @@ def mirror_buffer(c, tok):
                     posts.append({"key": n["id"], "data": {"channel": n.get("channelId"), "status": n.get("status"), "text": (n.get("text") or "")[:2200], "due_at": n.get("dueAt"), "sent_at": n.get("sentAt"), "external_link": n.get("externalLink"), "error": (n.get("error") or {}).get("message"), "assets": assets, "metrics": metrics, "metrics_updated_at": n.get("metricsUpdatedAt")}})
         if metrics_ok and b.get("metrics_note"): b = load_buf(); b.pop("metrics_note", None); save_buf(b)
         rate = load_buf().get("rate") or {}
-        for ch in chans: ch["data"].update({"metrics_note": metric_note, "truncated": truncated, "rate": rate, "refresh_every_s": BUFFER_REFRESH_S})
-        call(c, {"action": "mirror", "kind": "buffer:channels", "rows": chans, "full": True}, tok)
         try: tiktok_gone(posts)
         except Exception as e: log("tiktok check:", e)
+        tt = load_buf().get("tt_check")
+        for ch in chans: ch["data"].update({"metrics_note": metric_note, "truncated": truncated, "rate": rate, "refresh_every_s": BUFFER_REFRESH_S, "tiktok_check": tt})
+        call(c, {"action": "mirror", "kind": "buffer:channels", "rows": chans, "full": True}, tok)
         call(c, {"action": "mirror", "kind": "buffer:posts", "rows": posts, "full": True}, tok)
         call(c, {"action": "mirror", "kind": "buffer:error", "rows": [], "full": True}, tok)
         return {"ok": True, "channels": len(chans), "posts": len(posts), "truncated": truncated, "metrics_note": metric_note, "follower_field": ff}
