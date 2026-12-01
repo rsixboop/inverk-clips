@@ -5,6 +5,7 @@ import { tzOffsetMinutes } from "@/lib/autopost";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 const cache = new Map<string, { at: number; v: Analytics }>();
+export function dropAnalyticsCache(uid: string) { for (const k of [...cache.keys()]) if (k.startsWith(uid + ":")) cache.delete(k); }
 
 async function paged<T>(q: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>, max = 20_000): Promise<T[]> {
   const out: T[] = [];
@@ -19,7 +20,7 @@ async function paged<T>(q: (from: number, to: number) => PromiseLike<{ data: T[]
 
 export async function analyticsFor(uid: string, days: number): Promise<Analytics> {
   const key = `${uid}:${days}`; const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < 120_000) return hit.v;
+  if (hit && Date.now() - hit.at < 60_000) return hit.v;
   const { supabaseAdmin: db } = (await import("@/integrations/supabase/client.server")) as { supabaseAdmin: Db };
   const now = Date.now();
   const since = new Date(now - days * 86_400_000 - 3_600_000).toISOString();
@@ -32,7 +33,7 @@ export async function analyticsFor(uid: string, days: number): Promise<Analytics
     paged((a, b) => db.from("provider_configs").select("provider,settings").eq("user_id", uid).like("provider", "pack:%").range(a, b)),
     paged((a, b) => db.from("provider_configs").select("settings").eq("user_id", uid).like("provider", "autopost:%").range(a, b)),
     paged((a, b) => db.from("provider_configs").select("provider,settings").eq("user_id", uid).like("provider", "rating:%").range(a, b)),
-    paged((a, b) => db.from("vps_mirror").select("kind,row_key,data").eq("user_id", uid).in("kind", ["buffer:posts", "buffer:channels"]).range(a, b)),
+    paged((a, b) => db.from("vps_mirror").select("kind,row_key,data,updated_at").eq("user_id", uid).in("kind", ["buffer:posts", "buffer:channels", "youtube:channels", "youtube:videos"]).range(a, b)),
     db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", "ai").maybeSingle(),
   ]);
 
@@ -68,6 +69,13 @@ export async function analyticsFor(uid: string, days: number): Promise<Analytics
     }),
     channels: mirror.filter((m) => m.kind === "buffer:channels").map((m) => { const d = m.data as { name?: string; service?: string }; return { id: m.row_key, name: d.name ?? m.row_key.slice(0, 6), service: d.service ?? "" }; }),
     ai: { cap: Number(s.daily_cap_usd ?? 2), days: [...aiDays.values()].sort((a, b) => a.day.localeCompare(b.day)) },
+    ytChannels: mirror.filter((m) => m.kind === "youtube:channels").map((m) => { const d = m.data as { title?: string; subscribers?: number }; return { id: m.row_key, name: d.title ?? m.row_key.slice(0, 8), subscribers: typeof d.subscribers === "number" ? d.subscribers : null }; }),
+    ytVideos: mirror.filter((m) => m.kind === "youtube:videos").map((m) => { const d = m.data as { channel?: string; views?: number; likes?: number; comments?: number; published_at?: string; privacy?: string };
+      return { id: m.row_key, channel: d.channel ?? "", views: Number(d.views ?? 0), likes: Number(d.likes ?? 0), comments: Number(d.comments ?? 0), published_at: d.published_at ?? null, privacy: d.privacy ?? null }; }),
+    synced: {
+      buffer: mirror.filter((m) => m.kind === "buffer:posts").reduce<string | null>((a, m) => (!a || (m.updated_at as string) > a ? (m.updated_at as string) : a), null),
+      youtube: mirror.filter((m) => m.kind === "youtube:videos").reduce<string | null>((a, m) => (!a || (m.updated_at as string) > a ? (m.updated_at as string) : a), null),
+    },
   };
   const v = buildAnalytics(raw, days, now, tzOffsetMinutes(new Date(now)));
   cache.set(key, { at: Date.now(), v });

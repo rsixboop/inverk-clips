@@ -37,3 +37,12 @@ describe("pipeline analytics", () => {
     expect(a.series.reduce((s, b) => s + b.moments, 0)).toBe(3);
   });
 });
+
+describe("reach", () => {
+  it("sums views and likes per TikTok account and YouTube channel", () => {
+    const a = buildAnalytics({ ...raw, ytChannels: [{ id: "UCx", name: "Dota 2 Clipper", subscribers: 12 }],
+      ytVideos: [{ id: "v1", channel: "UCx", views: 240, likes: 9, comments: 1, published_at: null, privacy: "public" }] }, 7, NOW, 60);
+    expect(a.reach.totals).toMatchObject({ views: 840, likes: 18, tiktokViews: 600, youtubeViews: 240, posts: 2 });
+    expect(a.reach.channels.map((c) => [c.platform, c.name, c.views])).toEqual([["tiktok", "dota_clipper1", 600], ["youtube", "Dota 2 Clipper", 240]]);
+  });
+});

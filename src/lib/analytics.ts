@@ -8,11 +8,14 @@ export type RawPack = { src: string; state: string; out_job: string | null };
 export type RawLedger = { job_id: string; src: string | null; account: string; state: string; at: string; cmd_id: string | null };
 export type RawPost = { id: string; channel: string; status: string; sent_at: string | null; due_at: string | null; text: string; link: string | null; views: number; avg_watch: number; likes: number; comments: number; shares: number };
 export type RawChannel = { id: string; name: string; service: string };
+export type RawYtVideo = { id: string; channel: string; views: number; likes: number; comments: number; published_at: string | null; privacy: string | null };
+export type RawYtChannel = { id: string; name: string; subscribers: number | null };
 export type RawAiDay = { day: string; usd: number; calls: number; by_task?: Record<string, { calls: number; usd: number }> };
 export type Raw = {
   monitors: RawMonitor[]; highlights: RawHighlight[]; clips: RawClip[]; packs: RawPack[]; ledger: RawLedger[];
   safety: Record<string, string>; ratings: Record<string, number>; postOfCmd: Record<string, string>;
   posts: RawPost[]; channels: RawChannel[]; ai: { cap: number; days: RawAiDay[] };
+  ytVideos?: RawYtVideo[]; ytChannels?: RawYtChannel[]; synced?: { buffer: string | null; youtube: string | null };
 };
 
 /** Why a moment did not become a clip. Order = display order. */
@@ -55,6 +58,12 @@ export type Analytics = {
   categories: (Row & { name: string })[];
   triggers: (Row & { trigger: string })[];
   costs: { cap: number; todayUsd: number; todayCalls: number; byTask: { task: string; usd: number; calls: number }[]; days: { day: string; usd: number }[] };
+  /** All-time audience numbers per channel (TikTok via Buffer metrics, YouTube via Data API), with sync times. */
+  reach: {
+    totals: { views: number; likes: number; comments: number; posts: number; tiktokViews: number; youtubeViews: number; tiktokLikes: number; youtubeLikes: number };
+    channels: { platform: "tiktok" | "youtube"; id: string; name: string; posts: number; views: number; likes: number; comments: number; avgViews: number | null; subscribers: number | null; best: { title: string; views: number; link: string | null } | null }[];
+    synced: { buffer: string | null; youtube: string | null };
+  };
   recording: { id: string; name: string; state: string; buffer_s: number; quality: string | null; version: string | null; error: string | null; live: boolean; lost: number; clips: number }[];
 };
 
@@ -197,5 +206,27 @@ export function buildAnalytics(raw: Raw, days: number, now = Date.now(), tzOffse
       version: m.recorder?.version ?? null, error: m.recorder?.capture_state === "idle" && !m.live ? null : m.recorder?.error ?? null, live: m.live, lost: mh.filter((h) => dropReason(h) === "rec_loss").length, clips: mh.filter((h) => h.status === "done").length };
   }).sort((a, b) => Number(b.live) - Number(a.live) || b.lost - a.lost);
 
-  return { period: { days, from: new Date(from).toISOString(), to: new Date(to).toISOString(), hourly }, kpi, funnel, drops, series, accounts, topPosts, streamers, categories, triggers, costs, recording };
+  // Reach: every published TikTok post and every YouTube upload of ours, all time.
+  const reachCh: Analytics["reach"]["channels"] = [];
+  for (const id of new Set(raw.posts.map((p) => p.channel))) {
+    const ps = raw.posts.filter((p) => p.channel === id && p.status === "sent");
+    if (!ps.length) continue;
+    const best = [...ps].sort((x, y) => y.views - x.views)[0]!;
+    reachCh.push({ platform: "tiktok", id, name: chName.get(id) ?? id.slice(0, 6), posts: ps.length, views: ps.reduce((a, p) => a + p.views, 0), likes: ps.reduce((a, p) => a + p.likes, 0),
+      comments: ps.reduce((a, p) => a + p.comments, 0), avgViews: avg(ps.map((p) => p.views)), subscribers: null, best: { title: best.text.split("\n")[0]!.slice(0, 100), views: best.views, link: best.link } });
+  }
+  const ytName = new Map((raw.ytChannels ?? []).map((c) => [c.id, c]));
+  for (const id of new Set([...(raw.ytChannels ?? []).map((c) => c.id), ...(raw.ytVideos ?? []).map((v) => v.channel)])) {
+    const vs = (raw.ytVideos ?? []).filter((v) => v.channel === id);
+    const best = [...vs].sort((x, y) => y.views - x.views)[0];
+    reachCh.push({ platform: "youtube", id, name: ytName.get(id)?.name ?? id.slice(0, 8), posts: vs.length, views: vs.reduce((a, v) => a + v.views, 0), likes: vs.reduce((a, v) => a + v.likes, 0),
+      comments: vs.reduce((a, v) => a + v.comments, 0), avgViews: avg(vs.map((v) => v.views)), subscribers: ytName.get(id)?.subscribers ?? null,
+      best: best ? { title: "", views: best.views, link: `https://youtube.com/shorts/${best.id}` } : null });
+  }
+  reachCh.sort((a, b) => b.views - a.views);
+  const sum = (pf: "tiktok" | "youtube" | null, k: "views" | "likes" | "comments" | "posts") => reachCh.filter((c) => !pf || c.platform === pf).reduce((a, c) => a + c[k], 0);
+  const reach = { channels: reachCh, synced: raw.synced ?? { buffer: null, youtube: null },
+    totals: { views: sum(null, "views"), likes: sum(null, "likes"), comments: sum(null, "comments"), posts: sum(null, "posts"), tiktokViews: sum("tiktok", "views"), youtubeViews: sum("youtube", "views"), tiktokLikes: sum("tiktok", "likes"), youtubeLikes: sum("youtube", "likes") } };
+
+  return { period: { days, from: new Date(from).toISOString(), to: new Date(to).toISOString(), hourly }, kpi, funnel, drops, series, accounts, topPosts, streamers, categories, triggers, costs, reach, recording };
 }

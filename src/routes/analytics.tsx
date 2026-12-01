@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { useServerFn } from "@tanstack/react-start";
 import { AlertTriangle, ExternalLink, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/studio/AppShell";
 import { PageHeader, Panel, Pill, Segmented, fmtAgo } from "@/components/layout/Page";
 import { BarList, MiniColumns, Section, SortTable, Tile, nf, pct, usd, type Col } from "@/components/analytics/parts";
-import { getAnalytics } from "@/lib/analytics.functions";
+import { getAnalytics, refreshReach } from "@/lib/analytics.functions";
 import { TRIGGER_LABEL, type Analytics } from "@/lib/analytics";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -22,7 +23,7 @@ export const Route = createFileRoute("/analytics")({
 
 type Days = "1" | "7" | "30";
 const SECTIONS = [
-  ["summary", "Сводка"], ["funnel", "Воронка"], ["dynamics", "Динамика"], ["tiktok", "TikTok"], ["streamers", "Стримеры"],
+  ["summary", "Сводка"], ["reach", "Просмотры"], ["funnel", "Воронка"], ["dynamics", "Динамика"], ["tiktok", "TikTok"], ["streamers", "Стримеры"],
   ["content", "Категории"], ["costs", "Затраты"], ["recording", "Запись"],
 ] as const;
 const TASK: Record<string, string> = { scene: "кадр сцены", event: "событие в кадре", dialogue: "оценка речи", describe: "описание клипа", plan: "планирование", news: "новости", translate: "перевод", layout: "раскладка", caption: "подписи и обрезка", category: "игра клипа", safety: "нагота и обложка", moment: "оценка момента", whisper_live: "речь в эфире", whisper_clip: "субтитры клипа", benchmark: "тест" };
@@ -85,6 +86,8 @@ function Body({ a }: { a: Analytics }) {
         </div>
         <p className="text-xs text-muted-foreground">В очереди Buffer: <b className="text-foreground">{nf(k.scheduled)}</b> · упаковано {nf(k.packaged)} · твои оценки клипов: 👍 {k.likes} · 👎 {k.dislikes}</p>
       </Section>
+
+      <Reach a={a} />
 
       <Section id="funnel" title="Воронка" description="Что стало с моментами, найденными за период: сколько дошло до каждого шага и где они отсеиваются.">
         <div className="grid gap-3 lg:grid-cols-2">
@@ -220,5 +223,52 @@ function Body({ a }: { a: Analytics }) {
         </Panel>
       </Section>
     </>
+  );
+}
+
+/** All-time views and likes per TikTok account and YouTube channel, with a manual refresh. */
+function Reach({ a }: { a: Analytics }) {
+  const r = a.reach; const qc = useQueryClient(); const refresh = useServerFn(refreshReach);
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      await refresh();
+      toast.success("Запросил свежие цифры у Buffer и YouTube — обновятся за ~1 минуту");
+      for (const ms of [20_000, 45_000, 80_000]) setTimeout(() => qc.invalidateQueries({ queryKey: ["analytics"] }), ms);
+      setTimeout(() => setBusy(false), 80_000);
+    } catch (e) { toast.error((e as Error).message); setBusy(false); }
+  };
+  return (
+    <Section id="reach" title="Просмотры и лайки" description="За всё время по всем опубликованным роликам. TikTok — по данным Buffer (сам Buffer подтягивает цифры из TikTok с задержкой), YouTube — напрямую из YouTube API.">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <Button size="sm" variant="secondary" onClick={run} disabled={busy}><RefreshCw className={cn("h-4 w-4", busy && "animate-spin")} />Обновить просмотры</Button>
+        <span>TikTok обновлён {fmtAgo(r.synced.buffer)} · YouTube {fmtAgo(r.synced.youtube)}</span>
+      </div>
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <Tile label="Всего просмотров" value={nf(r.totals.views)} sub={`${nf(r.totals.posts)} роликов`} />
+        <Tile label="Всего лайков" value={nf(r.totals.likes)} sub={`${nf(r.totals.comments)} комментариев`} />
+        <Tile label="TikTok просмотры" value={nf(r.totals.tiktokViews)} />
+        <Tile label="TikTok лайки" value={nf(r.totals.tiktokLikes)} />
+        <Tile label="YouTube просмотры" value={nf(r.totals.youtubeViews)} />
+        <Tile label="YouTube лайки" value={nf(r.totals.youtubeLikes)} />
+      </div>
+      <Panel title="По каналам" bodyClassName="pt-1">
+        <SortTable rows={r.channels} rowKey={(c) => `${c.platform}:${c.id}`} initial="views" cols={[
+          { key: "name", label: "Канал", align: "left", value: (c) => c.name, render: (c) => (
+            <span className="inline-flex items-center gap-1.5 font-medium"><span className={cn("h-2 w-2 rounded-full", c.platform === "tiktok" ? "bg-foreground" : "bg-destructive")} />{c.platform === "tiktok" ? `@${c.name}` : c.name}<span className="text-[10px] font-normal text-muted-foreground">{c.platform === "tiktok" ? "TikTok" : "YouTube"}</span></span>) },
+          { key: "posts", label: "Роликов", value: (c) => c.posts },
+          { key: "views", label: "Просмотры", value: (c) => c.views },
+          { key: "avg", label: "На ролик", value: (c) => c.avgViews, render: (c) => nf(c.avgViews) },
+          { key: "likes", label: "Лайки", value: (c) => c.likes },
+          { key: "comments", label: "Комм.", value: (c) => c.comments },
+          { key: "subs", label: "Подписчики", value: (c) => c.subscribers, render: (c) => nf(c.subscribers) },
+          { key: "best", label: "Лучший ролик", value: (c) => c.best?.views ?? null, render: (c) => (c.best ? (
+            <a href={c.best.link ?? undefined} target="_blank" rel="noreferrer" className="inline-flex max-w-[16rem] items-center gap-1 text-muted-foreground hover:text-primary" title={c.best.title}>
+              {nf(c.best.views)}{c.best.title ? <span className="truncate">· {c.best.title}</span> : null}{c.best.link && <ExternalLink className="h-3 w-3 shrink-0" />}
+            </a>) : "—") },
+        ]} empty="Опубликованных роликов пока нет" />
+      </Panel>
+    </Section>
   );
 }
