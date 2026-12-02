@@ -11,14 +11,14 @@ Stdlib only.
 """
 import calendar, json, os, queue, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
-VERSION = "1.14"
+VERSION = "1.15"
 CONF_DIR = os.environ.get("INVERK_AGENT_CONF", "/etc/inverk-agent")
 STATE_DIR = os.environ.get("INVERK_AGENT_STATE", "/var/lib/inverk-agent")
 DEFAULTS = {"server": "https://inverk-clips.lovable.app", "db": "/var/lib/inverk-studio/reddit-studio.sqlite3",
             "buffer_key": "/var/lib/inverk-studio/buffer.key", "units": [], "unit_glob": "inverk*",
             "rows_per_table": 500}
 OPS = {"reddit.add", "collect.set", "service.restart", "sync.now", "buffer.refresh", "buffer.check_post", "buffer.create_draft", "buffer.ready_post", "pack.render",
-       "youtube.connect", "youtube.disconnect", "youtube.upload", "youtube.refresh"}
+       "youtube.connect", "youtube.disconnect", "youtube.upload", "youtube.refresh", "buffer.delete_post"}
 
 def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -761,6 +761,16 @@ def yt_worker(c, tok):
         with yt_lock: yt_busy.discard(cmd["id"])
 
 
+def op_delete_post(c, a):
+    """Withdraw a still-queued post the server's autopost created (owner 👎 or failed safety after queueing)."""
+    pid = a.get("post_id", "")
+    if not re.match(r"^[a-f0-9]{24}$", pid): raise RuntimeError("bad post id")
+    r = gql(c, "mutation($input: DeletePostInput!) { deletePost(input: $input) { __typename ... on DeletePostSuccess { id } ... on MutationError { message } } }", {"input": {"id": pid}})
+    d = (r or {}).get("deletePost") or {}
+    if d.get("__typename") != "DeletePostSuccess": raise RuntimeError("Buffer: " + str(d.get("message") or d)[:200])
+    return {"deleted": d.get("id") or pid}
+
+
 def run_op(c, tok, cmd, st):
     if cmd["id"] in st["done"]: return st["done"][cmd["id"]]  # already executed: report the same outcome again
     op, a = cmd["op"], cmd.get("args") or {}
@@ -778,6 +788,7 @@ def run_op(c, tok, cmd, st):
         elif op == "sync.now": r = mirror_db(c, tok)
         elif op == "buffer.refresh": r = mirror_buffer(c, tok)
         elif op == "buffer.check_post": r = op_check_post(c, a, tok)
+        elif op == "buffer.delete_post": r = op_delete_post(c, a)
         elif op == "youtube.connect": r = op_yt_connect(c, tok)
         elif op == "youtube.disconnect": r = op_yt_disconnect(c, tok, a)
         elif op == "youtube.refresh": r = mirror_youtube(c, tok)

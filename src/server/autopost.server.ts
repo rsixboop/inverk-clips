@@ -5,7 +5,7 @@
 // - submissions reuse the owner's tiktokPost path (agent re-checks the channel; ambiguous outcomes never replayed);
 // - when an account's pool is short, the best fresh raw clips of its streamers are queued for packaging (daily cap).
 import { AUTOPOST_DEFAULTS, DEFAULT_RULE, upcomingSlots, rankScore, ratedRank, composeCaption, localYmd, queueAllowance, fitsAccount, type AutopostSettings, type RawCandidate } from "@/lib/autopost";
-import { agentSupportsQueue } from "@/lib/vps-ops";
+import { agentSupportsQueue, agentSupportsDelete } from "@/lib/vps-ops";
 
 type Db = (typeof import("@/integrations/supabase/client.server"))["supabaseAdmin"];
 async function admin(): Promise<Db> { return (await import("@/integrations/supabase/client.server")).supabaseAdmin; }
@@ -172,16 +172,36 @@ async function runOwner(db: Db, uid: string, force: boolean): Promise<string> {
       log.push(r);
     }
   }
-  // Posts queued before the safety gate existed (or by hand) get the same check, so the owner can pull unsafe ones from Buffer.
-  for (const l of ledger.filter((x) => x.state === "submitted" && now.getTime() - Date.parse(x.at) < 48 * 3600_000)) {
-    if (safetyChecks >= MAX_SAFETY_CHECKS) break;
+  // Every post still waiting in the Buffer queue keeps being checked: a clip the owner 👎'd or that fails the
+  // nudity/speech checks after it was queued (GTA posts waited 3 days and went out muted, 2026-12-02) is withdrawn
+  // from Buffer (agent 1.15 `buffer.delete_post`) and its plan slot is refilled.
+  const queued = ledger.filter((x) => x.state === "submitted" && x.cmd_id);
+  if (queued.length) {
+    const { data: qc } = await db.from("vps_commands").select("id,result").eq("user_id", uid).in("id", queued.map((l) => l.cmd_id!));
+    const postOf = new Map((qc ?? []).map((c) => [c.id as string, (c.result as { post_id?: string } | null)?.post_id ?? null]));
+    const waiting = new Set((mirror ?? []).filter((m) => m.kind === "buffer:posts" && (m.data as { status?: string }).status === "scheduled").map((m) => m.row_key));
+    const inQueue = queued.filter((l) => { const pid = postOf.get(l.cmd_id!); return pid && waiting.has(pid); });
+    const { getRatings } = await import("./ratings.server");
+    const rated = await getRatings(db, uid, inQueue.map((l) => l.src_job ?? l.job_id));
     const { getSafety } = await import("./safety.server");
-    const { data: heard } = await db.from("provider_configs").select("provider").eq("user_id", uid).eq("provider", `speechsafe:${l.src_job ?? l.job_id}`).maybeSingle();
-    if (await getSafety(db, uid, l.job_id) && heard) continue; // both checks done (speech check added 2026-11-30)
-    const { data: j } = await db.from("jobs").select("output_path").eq("id", l.job_id).eq("user_id", uid).maybeSingle();
-    safetyChecks++;
-    const v = await ensureSafe(db, uid, { id: l.job_id, output_path: j?.output_path ?? null, src: l.src_job ?? l.job_id });
-    if (v.verdict === "blocked") log.push(`⚠️ уже в очереди Buffer клип, который нарушает правила (${l.job_id.slice(0, 8)}): ${v.reason}`);
+    const canDelete = agentSupportsDelete(agent.agent_version);
+    for (const l of inQueue) {
+      const src = l.src_job ?? l.job_id; let why: string | null = rated.get(src)?.v === -1 ? "👎 в ленте" : null;
+      if (!why) {
+        // Cached verdicts cost nothing; a missing or outdated (stricter rule) check is one AI call, ≤ MAX per run.
+        if (!(await getSafety(db, uid, l.job_id))) { if (safetyChecks >= MAX_SAFETY_CHECKS) continue; safetyChecks++; }
+        const { data: j } = await db.from("jobs").select("output_path").eq("id", l.job_id).eq("user_id", uid).maybeSingle();
+        const v = await ensureSafe(db, uid, { id: l.job_id, output_path: j?.output_path ?? null, src });
+        if (v.verdict === "blocked") why = v.reason;
+      }
+      if (!why) continue;
+      const pid = postOf.get(l.cmd_id!)!;
+      if (!canDelete) { log.push(`⚠️ в очереди Buffer клип, который нельзя постить (${why.slice(0, 80)}) — обновите агент до 1.15 или удалите вручную`); continue; }
+      await db.from("vps_commands").upsert({ user_id: uid, agent_id: agent.id, op: "buffer.delete_post", args: { post_id: pid } as never, idem_key: `buffer.delete:${pid}` }, { onConflict: "user_id,idem_key", ignoreDuplicates: true });
+      l.state = "removed"; l.removed_at = now.toISOString();
+      await db.from("provider_configs").update({ settings: { ...l, withdrawn: why.slice(0, 200) } as never, updated_at: now.toISOString() }).eq("user_id", uid).eq("provider", `${LEDGER}${l.job_id}`);
+      log.push(`убран из очереди Buffer: «${(l.caption ?? "").split("\n")[0]!.slice(0, 40)}» — ${why.slice(0, 60)}`);
+    }
   }
   const packed_now = await topUpPacks(db, uid, s, deficits);
   return note([...log, packed_now ? `в упаковку: ${packed_now}` : ""].filter(Boolean).join(" · ") || "нет свободных слотов");

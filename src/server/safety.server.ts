@@ -86,17 +86,20 @@ async function ensureVisual(db: Db, uid: string, packed: { id: string; output_pa
 // Speech gate (owner 2026-11-30: TikTok muted two GTA posts for Community Guidelines — one was xQc swearing about
 // race/ethnicity and calling people "Epstein"). The vision check cannot hear; this one reads the clip's transcript.
 const SPEECH_PROMPT = `You check the spoken words of a short clip from a live stream before it is posted to TikTok. TikTok mutes or removes videos whose audio breaks its Community Guidelines.
-BLOCK when the speech contains any of: slurs or insults about race, ethnicity, nationality, religion, gender or sexuality; mocking or debating someone's race/ethnicity/religion; accusing real people of crimes or pedophilia (e.g. calling someone an "Epstein" person); sexual content or explicit sexual jokes; harassment or threats toward a real person; extremist, terrorist or Nazi references; promotion of drugs; self-harm; political or war propaganda; real threats or sustained bullying of a specific person.
+BLOCK when the speech contains any of: slurs or insults about race, ethnicity, nationality, religion, gender or sexuality; mocking or debating someone's race/ethnicity/religion; accusing real people of crimes or pedophilia (e.g. calling someone an "Epstein" person); ANY sexual topic, even casual and non-explicit — sex, porn, strip clubs/strippers, prostitution, "music for sex", sexual body parts, sexual innuendo (TikTok muted clips that only discussed a strip-club business plan); harassment or threats toward a real person; extremist, terrorist or Nazi references; promotion of drugs; self-harm; political or war propaganda; real threats or sustained bullying of a specific person.
 ALLOW: ordinary game talk, jokes, game violence, and SWEARING of any amount — including friendly banter between players or with chat ("иди нах*й", "долб*ёб", "f*** you" said to a friend or teammate). TikTok does not mute ordinary profanity; it mutes hate, sexual content and accusations. Only block profanity when it is a slur about a protected group.
 If unsure, BLOCK. Return strict JSON {"block": boolean, "reason": short Russian explanation naming the problem}.`;
-export type SpeechVerdict = { verdict: "ok" | "blocked" | "unknown"; reason: string; at: string };
+export type SpeechVerdict = { verdict: "ok" | "blocked" | "unknown"; reason: string; at: string; rule?: number };
+/** Bump when SPEECH_PROMPT gets stricter: cached "ok" verdicts of an older rule are checked again. */
+const SPEECH_RULE = 2;
 
 async function ensureSpeech(db: Db, uid: string, src: string): Promise<SpeechVerdict> {
   const key = `speechsafe:${src}`;
   const { data: row } = await db.from("provider_configs").select("settings").eq("user_id", uid).eq("provider", key).maybeSingle();
   const cached = row?.settings as SpeechVerdict | undefined;
-  if (cached && (cached.verdict !== "unknown" || Date.now() - Date.parse(cached.at) < UNKNOWN_RETRY_MS)) return cached;
-  const save = async (v: SpeechVerdict) => { await db.from("provider_configs").upsert({ user_id: uid, provider: key, settings: v as never, updated_at: v.at }, { onConflict: "user_id,provider" }); return v; };
+  const stale = cached?.verdict === "ok" && (cached.rule ?? 1) < SPEECH_RULE;
+  if (cached && !stale && (cached.verdict !== "unknown" || Date.now() - Date.parse(cached.at) < UNKNOWN_RETRY_MS)) return cached;
+  const save = async (v0: SpeechVerdict) => { const v = { ...v0, rule: SPEECH_RULE }; await db.from("provider_configs").upsert({ user_id: uid, provider: key, settings: v as never, updated_at: v.at }, { onConflict: "user_id,provider" }); return v; };
   const at = new Date().toISOString();
   const { data: ca } = await db.from("clip_analysis").select("words").eq("job_id", src).eq("user_id", uid).limit(1).maybeSingle();
   const text = (Array.isArray(ca?.words) ? (ca!.words as { word?: string }[]) : []).map((w) => String(w.word ?? "").trim()).filter(Boolean).join(" ").slice(0, 6000);

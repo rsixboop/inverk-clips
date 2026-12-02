@@ -42,6 +42,8 @@ export const VPS_OPS = {
     trim_start: z.number().min(0).max(600).optional(), trim_dur: z.number().min(1).max(600).optional(), // agent 1.9+: smart start/end
   }).strict(),
   // YouTube (agent 1.11+): device-flow connect, server-built uploads; OAuth client + refresh tokens stay on the VPS.
+  // Withdraw a queued post our autopost created (👎 or failed safety after queueing); agent 1.15+.
+  "buffer.delete_post": z.object({ post_id: z.string().regex(/^[a-f0-9]{24}$/) }).strict(),
   "youtube.connect": z.object({}).strict(),
   "youtube.refresh": z.object({}).strict(),
   "youtube.disconnect": z.object({ channel_id: z.string().regex(/^UC[\w-]{22}$/) }).strict(),
@@ -104,4 +106,10 @@ export function agentSupportsTrim(version?: string | null): boolean {
 export function agentSupportsYoutube(version?: string | null): boolean {
   const m = /^(\d+)\.(\d+)/.exec(version ?? "");
   return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 11));
+}
+
+/** buffer.delete_post needs agent 1.15. */
+export function agentSupportsDelete(version?: string | null): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 15));
 }
